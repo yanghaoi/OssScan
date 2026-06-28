@@ -5,7 +5,9 @@ import burp.Utils.Poc_Scan;
 
 import javax.swing.*;
 import javax.swing.table.AbstractTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableModel;
+import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.awt.datatransfer.Clipboard;
 import java.net.URL;
@@ -295,7 +297,53 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
 
         public URLTable(TableModel tableModel) {
             super(tableModel);
-            setupPopupMenu(); // 在构造函数中调用
+            setAutoResizeMode(JTable.AUTO_RESIZE_SUBSEQUENT_COLUMNS);
+            setFillsViewportHeight(true);
+
+            // ID 列数字居中显示
+            DefaultTableCellRenderer centerRenderer = new DefaultTableCellRenderer();
+            centerRenderer.setHorizontalAlignment(SwingConstants.CENTER);
+            if (getColumnModel().getColumnCount() >= 4) {
+                getColumnModel().getColumn(0).setCellRenderer(centerRenderer);
+            }
+
+            addComponentListener(new java.awt.event.ComponentAdapter() {
+                @Override
+                public void componentResized(java.awt.event.ComponentEvent e) {
+                    adjustColumnWidths();
+                }
+            });
+            SwingUtilities.invokeLater(this::adjustColumnWidths);
+            setupPopupMenu();
+        }
+
+        private void adjustColumnWidths() {
+            if (getColumnModel().getColumnCount() < 4) return;
+
+            int totalWidth = getWidth();
+            if (totalWidth <= 0) return;
+
+            int idWidth = Math.max(40, (int) (totalWidth * 0.10));
+            int hostWidth = Math.max(100, (int) (totalWidth * 0.35));
+            int cloudWidth = Math.max(60, (int) (totalWidth * 0.20));
+            int issueWidth = Math.max(80, totalWidth - idWidth - hostWidth - cloudWidth);
+            if (issueWidth < 80) issueWidth = 80;
+
+            getColumnModel().getColumn(0).setMinWidth(40);
+            getColumnModel().getColumn(0).setPreferredWidth(idWidth);
+            getColumnModel().getColumn(0).setMaxWidth(90);
+
+            getColumnModel().getColumn(1).setMinWidth(100);
+            getColumnModel().getColumn(1).setPreferredWidth(hostWidth);
+
+            getColumnModel().getColumn(2).setMinWidth(60);
+            getColumnModel().getColumn(2).setPreferredWidth(cloudWidth);
+
+            getColumnModel().getColumn(3).setMinWidth(80);
+            getColumnModel().getColumn(3).setPreferredWidth(issueWidth);
+
+            revalidate();
+            repaint();
         }
         private void setupPopupMenu() {
             JPopupMenu popupMenu = new JPopupMenu();
