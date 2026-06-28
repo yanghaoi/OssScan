@@ -1,0 +1,14 @@
+# Maven 编译输出
+target/
+
+# IDE 文件
+.idea/
+*.iml
+.vscode/
+*.code-workspace
+*.class
+
+# 系统文件
+*.log
+.DS_Store
+Thumbs.db
