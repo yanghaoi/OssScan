@@ -22,8 +22,6 @@ import java.io.PrintWriter;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
-import java.util.List;
-import java.util.Base64;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -49,7 +47,6 @@ public class BurpExtender extends AbstractTableModel implements IBurpExtender, I
     private ArrayList<TablesData> Udatas = new ArrayList();
 
     private URLTable Utable;
-    private IProxyListener proxyListener;
     private final ExecutorService scanExecutor = Executors.newFixedThreadPool(3);
 
     // 统一配置文件路径：使用 JVM 工作目录并固定为 OssScan_config.json
@@ -200,7 +197,7 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
         mainUi = M_JTabbedPane;
 
         // 注册代理监听器（使用 ProxyProcessor 解耦）
-        proxyListener = new ProxyProcessor(callbacks, helpers, scanExecutor, scanDedup, urlScanDedup,
+        var proxyListener = new ProxyProcessor(callbacks, helpers, scanExecutor, scanDedup, urlScanDedup,
                 proxyConfig, this::addScanResult, SCAN_TTL_MS,
                 extensionConfig.officialDomainsBlocklist);
         callbacks.registerProxyListener(proxyListener);

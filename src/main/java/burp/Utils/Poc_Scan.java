@@ -1478,7 +1478,6 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
         EnumSet<Finding> found = EnumSet.noneOf(Finding.class);
 
 
-        String pocs = null;
         // 发送请求并分析响应
         for (String poc : currentPocList) {
             if (isHostUnreachableBlocked(hostName)) {
@@ -1933,50 +1932,10 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
     }
 
     /**
-     * 分析响应并判断是否存在漏洞
-     */
-    private static String analyzeResponse(
-            IExtensionHelpers helpers,
-            IHttpRequestResponse response,
-            StorageProvider provider,
-            String poc) {
-
-        try {
-            byte[] responseBytes = response.getResponse();
-            String responseString = new String(responseBytes, StandardCharsets.UTF_8);
-            IResponseInfo analyzeResponse = helpers.analyzeResponse(responseBytes);
-            int statusCode = analyzeResponse.getStatusCode();
-
-            if (statusCode == 200 || statusCode == 201 || statusCode == 204) {
-                if (responseString.contains("</ListBucketResult>")) {
-                    return "Bucket遍历";
-                } else if (responseString.contains("<AccessControlPolicy>")) {
-                    return "Bucket ACL可读";
-                } else if (responseString.contains("\"Effect\": \"Allow\"")) { // 修复大小写问题
-                    return "Bucket 权限策略为允许";
-                } else if (poc.startsWith("PUT ")) {
-                    return "Bucket文件上传";
-                }
-            } else if (statusCode == 404 && (poc.equals("GET / HTTP/1.1") || poc.equals("GET /?list-type=2"))
-                    && responseString.contains("The specified bucket does not exist")) {
-                // 经验：腾讯 COS 的 404 文案可能不同，避免误判
-                if (provider != StorageProvider.TENCENT_COS) {
-                    return "Bucket可接管";
-                }
-            }
-        } catch (Exception e) {
-            // 忽略异常
-        }
-        return null;
-    }
-
-    /**
      * 提取路径层级
      */
     
-    /** 发送一次轻量 GET 用于判定目标是否为对象存储（通过响应头特征）。失败则返回空列表。
- *  旧版调用保持兼容：默认探测 "/"。
- */
+    /** 发送一次轻量 GET 用于判定目标是否为对象存储（通过响应头特征）。失败则返回空列表。 */
 private static List<String> probeResponseHeaders(
         IBurpExtenderCallbacks callbacks,
         IExtensionHelpers helpers,

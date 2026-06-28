@@ -70,13 +70,6 @@ public final class StorageDetector {
         return new StorageProfile(StorageProvider.UNKNOWN, StorageKind.UNKNOWN, "no storage traits");
     }
 
-    /** Alibaba-only header confirmation kept for backward compatibility.
-     * @deprecated 不再被调用，保留仅用于手动调试 */
-    @Deprecated
-    public static boolean confirmAlibabaByHeaders(List<String> headers) {
-        return detectByHeaders(null, headers).provider() == StorageProvider.ALIBABA_OSS;
-    }
-
     private static StorageProfile detectByHostHint(String host) {
         DebugLog.debug("StorageDetector.detectByHostHint: host=" + host);
         if (host == null) host = "";
