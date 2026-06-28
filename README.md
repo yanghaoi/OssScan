@@ -97,6 +97,14 @@ mvn clean package
 }
 ```
 
+| 配置项 | 类型 | 默认值 | 说明 |
+|--------|------|--------|------|
+| `master_enabled` | bool | `true` | **扩展总开关**。关闭后扩展不进行任何探测、POC 发送和检测。 |
+| `scan_official_domains` | bool | `false` | **扫描官方云域名**。关闭时自动过滤阿里云 `aliyuncs.com`、腾讯云 `myqcloud.com` 等官方域名。开启后将包含官方域名的扫描。 |
+| `scan_response_body_for_non_file_requests` | bool | `false` | **扫描非文件请求的响应体**。对无文件后缀的请求，也会从响应体中提取 URL 进行扫描。开启后会增加扫描覆盖范围，但可能产生更多请求。 |
+| `official_domains_blocklist` | string[] | 见上方 | **官方域名黑名单**。`scan_official_domains` 关闭时，匹配此列表的域名会被跳过。可自行添加/删除需要过滤的域名。 |
+| `disabled_poc_types` | string[] | `[]` | **禁用的 POC 类型**。在此列出要禁用的检测项（仅被动扫描生效），可选值：`BUCKET_LIST`（遍历）、`BUCKET_ACL`（ACL 可读）、`BUCKET_POLICY`（权限策略）、`BUCKET_TAKEOVER`（Bucket 接管）、`BUCKET_PARSE`（解析漏洞）、`BUCKET_PUT_UPLOAD`（文件上传）。 |
+
 也可在 Burp 的 **OssScan → Config** 标签页中直接可视配置。
 
 ## ☁️ 支持的云存储厂商
