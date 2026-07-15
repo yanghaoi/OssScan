@@ -1,10 +1,6 @@
 package burp.Utils;
 
-import burp.Utils.DebugLog;
-import burp.Utils.VulnLogger;
-
 import burp.*;
-
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -13,7 +9,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-
 import burp.Utils.analyzer.*;
 
 public class Poc_Scan {

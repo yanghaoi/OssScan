@@ -10,7 +10,6 @@ import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
 import java.util.Date;
-import burp.Utils.ConfigManager;
 
 public final class VulnLogger {
     private static final String LOG_FILE_PREFIX = "OssScan_vuln-";

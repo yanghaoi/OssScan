@@ -1,14 +1,11 @@
 package burp.Utils.analyzer;
 
 import burp.Utils.DebugLog;
-
 import burp.IExtensionHelpers;
 import burp.IHttpRequestResponse;
-import burp.IResponseInfo;
 import burp.Utils.Poc_Scan;
 import burp.Utils.StorageKind;
 import burp.Utils.StorageProfile;
-
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
