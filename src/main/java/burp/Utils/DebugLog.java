@@ -1,6 +1,7 @@
 package burp.Utils;
 
-import burp.IBurpExtenderCallbacks;
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.logging.Logging;
 
 import java.io.PrintWriter;
 import java.text.SimpleDateFormat;
@@ -61,11 +62,14 @@ public final class DebugLog {
 
     private DebugLog() {}
 
-    public static void init(IBurpExtenderCallbacks callbacks) {
-        if (callbacks == null) return;
+    private static Logging logging;
+
+    public static void init(MontoyaApi api) {
+        if (api == null) return;
         try {
-            out = new PrintWriter(callbacks.getStdout(), true);
-            err = new PrintWriter(callbacks.getStderr(), true);
+            logging = api.logging();
+            out = new PrintWriter(logging.output(), true);
+            err = new PrintWriter(logging.error(), true);
         } catch (Throwable ignored) {
             // Fallback to System.out/err
         }

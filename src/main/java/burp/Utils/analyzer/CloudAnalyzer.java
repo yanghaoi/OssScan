@@ -1,8 +1,7 @@
 package burp.Utils.analyzer;
 
-import burp.IExtensionHelpers;
-import burp.IHttpRequestResponse;
 import burp.Utils.StorageProfile;
+import burp.api.montoya.http.message.HttpRequestResponse;
 
 import java.util.List;
 
@@ -24,10 +23,9 @@ public interface CloudAnalyzer {
     /**
      * Analyze one response and return a finding (or none).
      *
-     * @param helpers Burp helpers
-     * @param response request/response
+     * @param response request/response (Montoya API)
      * @param profile detected storage profile
      * @param poc the POC line, e.g. "GET /?acl HTTP/1.1"
      */
-    AnalyzerResult analyze(IExtensionHelpers helpers, IHttpRequestResponse response, StorageProfile profile, String poc);
+    AnalyzerResult analyze(HttpRequestResponse response, StorageProfile profile, String poc);
 }

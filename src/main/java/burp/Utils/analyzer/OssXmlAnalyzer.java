@@ -1,11 +1,10 @@
 package burp.Utils.analyzer;
 
 import burp.Utils.DebugLog;
-import burp.IExtensionHelpers;
-import burp.IHttpRequestResponse;
 import burp.Utils.Poc_Scan;
 import burp.Utils.StorageKind;
 import burp.Utils.StorageProfile;
+import burp.api.montoya.http.message.HttpRequestResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -35,15 +34,14 @@ public final class OssXmlAnalyzer implements CloudAnalyzer {
     }
 
     @Override
-    public AnalyzerResult analyze(IExtensionHelpers helpers, IHttpRequestResponse response, StorageProfile profile, String poc) {
-        if (helpers == null || response == null || response.getResponse() == null || poc == null) {
+    public AnalyzerResult analyze(HttpRequestResponse response, StorageProfile profile, String poc) {
+        if (response == null || response.response() == null || poc == null) {
             return AnalyzerResult.none();
         }
         try {
-            var responseBytes = response.getResponse();
-            var info = helpers.analyzeResponse(responseBytes);
-            int code = info.getStatusCode();
-            var body = new String(responseBytes, StandardCharsets.UTF_8);
+            var resp = response.response();
+            int code = resp.statusCode();
+            var body = new String(resp.toByteArray().getBytes(), StandardCharsets.UTF_8);
 
             if (code == 200 || code == 201 || code == 204) {
                 if (body.contains("</ListBucketResult>") || body.contains("<ListBucketResult")) {

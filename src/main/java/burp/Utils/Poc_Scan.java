@@ -1,6 +1,12 @@
 package burp.Utils;
 
-import burp.*;
+import burp.PersistentHttpMessage;
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.core.ByteArray;
+import burp.api.montoya.http.HttpService;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.responses.HttpResponse;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -9,6 +15,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import burp.Utils.analyzer.*;
 
 public class Poc_Scan {
@@ -131,7 +138,7 @@ public class Poc_Scan {
      * GET 返回 200/206 说明文件已存储，可确认上传成功。
      */
     private static boolean verifyPutByGet(
-            IExtensionHelpers helpers, IBurpExtenderCallbacks callbacks,
+            MontoyaApi api,
             String hostName, int targetPort, boolean useHttps,
             String requestPath, String originalRefererOrNull,
             String expectedBodyContent) {
@@ -142,15 +149,14 @@ public class Poc_Scan {
         } else {
             getRequestString = buildRequestString(getRequestStr, hostName);
         }
-        IHttpRequestResponse getResponse = sendHttpRequest(helpers, callbacks, hostName, targetPort, useHttps, getRequestString, "");
-        if (getResponse != null && getResponse.getResponse() != null) {
-            IResponseInfo getInfo = helpers.analyzeResponse(getResponse.getResponse());
-            int getCode = getInfo.getStatusCode();
+        HttpRequestResponse getResponse = sendHttpRequest(api, hostName, targetPort, useHttps, getRequestString, "");
+        if (getResponse != null && getResponse.response() != null) {
+            int getCode = getResponse.response().statusCode();
             if (getCode != 200 && getCode != 206) return false;
             // 进一步验证：GET 响应体必须包含我们 PUT 上传的内容
             // 避免 ESA 等边缘网关对所有路径统一返回 200 的误报
             if (expectedBodyContent != null && !expectedBodyContent.isEmpty()) {
-                String fullResponse = new String(getResponse.getResponse(), StandardCharsets.UTF_8);
+                String fullResponse = getResponse.response().toString();
                 return fullResponse.contains(expectedBodyContent);
             }
             return true;
@@ -410,26 +416,25 @@ public class Poc_Scan {
 
     /** 对清理后的路径发送一次轻量 GET（Range: 0-0），探测文件是否存在。 */
     private static boolean probeCleanFilePath(
-            IBurpExtenderCallbacks callbacks, IExtensionHelpers helpers,
+            MontoyaApi api,
             String host, int port, boolean useHttps, String cleanPath) {
         try {
             if (isHostUnreachableBlocked(host)) return false;
             if (!allowHostRequest(host)) return false;
-            String proto = useHttps ? "https" : "http";
-            IHttpService svc = helpers.buildHttpService(host, port, proto);
+            HttpService svc = HttpService.httpService(host, port, useHttps);
             String req = "GET " + cleanPath + " HTTP/1.1\r\n" +
                     "Host: " + host + "\r\n" +
                     "Range: bytes=0-0\r\n" +
                     "Content-Type: text/html\r\n" +
                     "Connection: close\r\n\r\n";
-            IHttpRequestResponse rr = callbacks.makeHttpRequest(svc, req.getBytes(StandardCharsets.ISO_8859_1));
-            if (rr == null || rr.getResponse() == null) {
+            HttpRequest httpRequest = HttpRequest.httpRequest(svc, ByteArray.byteArray(req.getBytes(StandardCharsets.ISO_8859_1)));
+            HttpRequestResponse rr = api.http().sendRequest(httpRequest);
+            if (rr == null || rr.response() == null) {
                 recordReachability(host, false);
                 return false;
             }
             recordReachability(host, true);
-            IResponseInfo info = helpers.analyzeResponse(rr.getResponse());
-            int code = info.getStatusCode();
+            int code = rr.response().statusCode();
             return code >= 200 && code < 400;
         } catch (Throwable t) {
             recordReachability(host, false);
@@ -634,10 +639,9 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
      * 被动扫描方法，基于代理流量进行漏洞检测
      */
     public static List<RequestResponseWrapper> buildHttpServiceFromUrl(
-            IBurpExtenderCallbacks callbacks,
-            IExtensionHelpers helpers,
+            MontoyaApi api,
             HashMap<String, ArrayList<String>> couldHashMap,
-            IHttpRequestResponse messageInfo,
+            HttpRequestResponse messageInfo,
             String fullUrl) {
 
         List<RequestResponseWrapper> results = new ArrayList<>();
@@ -660,15 +664,14 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
         DebugLog.setContext("scan:" + scanId);
         DebugLog.debug("buildHttpServiceFromUrl: sourceFullUrl=" + fullUrl);
         try {
-            IRequestInfo ri = helpers.analyzeRequest(messageInfo);
-            DebugLog.debug("buildHttpServiceFromUrl: messageInfo.url=" + (ri != null ? ri.getUrl() : null));
+            DebugLog.debug("buildHttpServiceFromUrl: messageInfo.url=" + (messageInfo != null && messageInfo.request() != null ? messageInfo.request().url() : null));
         } catch (Exception ignore) {}
         String modifiedUrl = null;
         String fileProbePath = null; // when fullUrl points to a file, probe this path to collect headers
         List<String> pathsAll = pathsHolder.get();
         pathsAll.clear(); // 清空之前的数据
         String putSeedPath = null; // PUT 前缀策略的“已发现路径种子”（目录优先）
-        String originalReferer = extractOriginalReferer(helpers, messageInfo);
+        String originalReferer = extractOriginalReferer(messageInfo);
         if (originalReferer != null && !originalReferer.isEmpty()) {
             DebugLog.debug("buildHttpServiceFromUrl: originalReferer=" + originalReferer);
         }
@@ -712,7 +715,7 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                     } else {
                         // 探测清理后的路径
                         DebugLog.debug("DirtyFile(probe): clean path=" + basePath + " host=" + hostName);
-                        boolean fileFound = probeCleanFilePath(callbacks, helpers, hostName, port, useHttps, basePath);
+                        boolean fileFound = probeCleanFilePath(api, hostName, port, useHttps, basePath);
                         if (!fileFound) {
                             skipParseVuln = true;
                             recordDirtyFile404(hostName, port, parentDir, basePath);
@@ -826,10 +829,12 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
         List<String> sourceRespHeaders = Collections.emptyList();
         String sourceEvidence = "none";
         try {
-            if (messageInfo != null && messageInfo.getResponse() != null) {
-                IResponseInfo info = helpers.analyzeResponse(messageInfo.getResponse());
-                if (info != null && info.getHeaders() != null) {
-                    sourceRespHeaders = info.getHeaders();
+            if (messageInfo != null && messageInfo.response() != null) {
+                var respHeaders = messageInfo.response().headers();
+                if (respHeaders != null) {
+                    sourceRespHeaders = respHeaders.stream()
+                            .map(h -> h.name() + ": " + h.value())
+                            .collect(Collectors.toList());
                     sourceEvidence = "proxy-response";
                 }
             }
@@ -843,21 +848,21 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                 // because some providers expose identifying headers only when special params are present.
                 if (isTargetFileUrl && modifiedUrl != null && !modifiedUrl.isEmpty()) {
                     DebugLog.debug("PreProbe(storage@source): no proxy headers; probing modified file URL for evidence. host=" + hostName + " path=" + modifiedUrl);
-                    List<String> probed = probeResponseHeaders(callbacks, helpers, hostName, port, useHttps, modifiedUrl);
+                    List<String> probed = probeResponseHeaders(api, hostName, port, useHttps, modifiedUrl);
                     if (probed != null && !probed.isEmpty()) {
                         sourceRespHeaders = probed;
                         sourceEvidence = "pre-probe-file-modified";
                         DebugLog.debug("PreProbe(storage@source): headers.count=" + sourceRespHeaders.size());
                     } else {
                         DebugLog.debug("PreProbe(storage@source): modified file probe failed, falling back to file path probe");
-                        List<String> probedFile = probeResponseHeaders(callbacks, helpers, hostName, port, useHttps, fileProbePath == null ? "/" : fileProbePath);
+                        List<String> probedFile = probeResponseHeaders(api, hostName, port, useHttps, fileProbePath == null ? "/" : fileProbePath);
                         if (probedFile != null && !probedFile.isEmpty()) {
                             sourceRespHeaders = probedFile;
                             sourceEvidence = "pre-probe-file";
                             DebugLog.debug("PreProbe(storage@source): headers.count=" + sourceRespHeaders.size());
                         } else {
                             DebugLog.debug("PreProbe(storage@source): file probe failed, falling back to root probe");
-                            List<String> probedRoot = probeResponseHeaders(callbacks, helpers, hostName, port, useHttps);
+                            List<String> probedRoot = probeResponseHeaders(api, hostName, port, useHttps);
                             if (probedRoot != null && !probedRoot.isEmpty()) {
                                 sourceRespHeaders = probedRoot;
                                 sourceEvidence = "pre-probe-root";
@@ -869,7 +874,7 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                     }
                 } else {
                     DebugLog.debug("PreProbe(storage@source): no proxy headers; probing GET / for evidence. host=" + hostName);
-                    List<String> probed = probeResponseHeaders(callbacks, helpers, hostName, port, useHttps);
+                    List<String> probed = probeResponseHeaders(api, hostName, port, useHttps);
                     if (probed != null && !probed.isEmpty()) {
                         sourceRespHeaders = probed;
                         sourceEvidence = "pre-probe";
@@ -930,7 +935,7 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
             StorageProfile profile = getCachedProfile(candidateHost);
             List<String> probeHeaders = Collections.emptyList();
             if (profile == null || profile.provider() == StorageProvider.UNKNOWN || "date_tidy".equals(profile.reason())) {
-                probeHeaders = probeResponseHeaders(callbacks, helpers, candidateHost, candidatePort, candidateHttps);
+                probeHeaders = probeResponseHeaders(api, candidateHost, candidatePort, candidateHttps);
                 profile = StorageDetector.detect(candidateHost, "https://" + candidateHost + "/", probeHeaders);
                 putCachedProfile(candidateHost, profile);
             }
@@ -1012,12 +1017,12 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                                 }
                                 pocsSent++;
                                 var parseResult = checkParseVulnerabilityWithCompare(
-                                        helpers, callbacks,
+                                        api,
                                         candidateHost, candidatePort, candidateHttps,
                                         modifiedUrl, originalReferer);
                                 String message = parseResult.message();
-                                IHttpRequestResponse pocResponse = parseResult.response();
-                                if (pocResponse != null && pocResponse.getResponse() != null) {
+                                HttpRequestResponse pocResponse = parseResult.response();
+                                if (pocResponse != null && pocResponse.response() != null) {
                                     responsesOk++;
                                 }
                                 if (message != null) {
@@ -1066,11 +1071,11 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                                     String requestStr = method + " " + requestPath + " " + protocol;
                                     String requestString = buildRequestString(requestStr, candidateHost, originalReferer);
                                     pocsSent++;
-                                    IHttpRequestResponse response = sendHttpRequest(helpers, callbacks, candidateHost, candidatePort, candidateHttps, requestString, putPlan.body);
+                                    HttpRequestResponse response = sendHttpRequest(api, candidateHost, candidatePort, candidateHttps, requestString, putPlan.body);
                                     String message = null;
-                                    if (response != null && response.getResponse() != null) {
+                                    if (response != null && response.response() != null) {
                                         responsesOk++;
-                                        AnalyzerResult ar = analyzer.analyze(helpers, response, profile, "PUT " + requestPath + " HTTP/1.1");
+                                        AnalyzerResult ar = analyzer.analyze(response, profile, "PUT " + requestPath + " HTTP/1.1");
                                         if (ar.finding() != null) {
                                             if (!isFindingDisabled(ar.finding())) {
                                                 found.add(ar.finding());
@@ -1101,10 +1106,9 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                                             }
                                         } else {
                                             // 有响应但无ETag证据 → GET验证文件是否存在
-                                            IResponseInfo respInfo = helpers.analyzeResponse(response.getResponse());
-                                            int statusCode = respInfo.getStatusCode();
+                                            int statusCode = response.response().statusCode();
                                             if (statusCode >= 200 && statusCode < 300
-                                                    && verifyPutByGet(helpers, callbacks, candidateHost, candidatePort, candidateHttps, requestPath, originalReferer, putPlan.body)) {
+                                                    && verifyPutByGet(api, candidateHost, candidatePort, candidateHttps, requestPath, originalReferer, putPlan.body)) {
                                                 // GET确认文件存在，上传成功
                                                 found.add(Finding.BUCKET_PUT_UPLOAD);
                                                 if ("/".equals(normalizePutPrefix(prefix))) {
@@ -1143,11 +1147,11 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                                         String requestStr = method + " " + requestPath + " " + protocol;
                                         String requestString = buildRequestString(requestStr, candidateHost, originalReferer);
                                         pocsSent++;
-                                        IHttpRequestResponse response = sendHttpRequest(helpers, callbacks, candidateHost, candidatePort, candidateHttps, requestString, "");
+                                        HttpRequestResponse response = sendHttpRequest(api, candidateHost, candidatePort, candidateHttps, requestString, "");
                                         String message = null;
-                                        if (response != null && response.getResponse() != null) {
+                                        if (response != null && response.response() != null) {
                                             responsesOk++;
-                                            AnalyzerResult ar = analyzer.analyze(helpers, response, profile, "GET " + requestPath + " HTTP/1.1");
+                                            AnalyzerResult ar = analyzer.analyze(response, profile, "GET " + requestPath + " HTTP/1.1");
                                             if (ar.finding() != null) {
                                                 if (!isFindingDisabled(ar.finding())) {
                                                     found.add(ar.finding());
@@ -1212,18 +1216,10 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
     }
 
     /**
-     * 主动扫描方法
+     * Montoya API主动扫描方法
      */
     public static List<RequestResponseWrapper> hostScan(
-            IBurpExtenderCallbacks callbacks,
-            IExtensionHelpers helpers,
-            String host) {
-        return hostScan(callbacks, helpers, host, false);
-    }
-
-    public static List<RequestResponseWrapper> hostScan(
-            IBurpExtenderCallbacks callbacks,
-            IExtensionHelpers helpers,
+            MontoyaApi api,
             String host,
             boolean forceScan) {
 
@@ -1235,15 +1231,14 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
         // 主动扫描模式：不应用 POC 类型过滤，全部 POC 均执行
         activeScanMode.set(true);
         try {
-        return hostScanInternal(callbacks, helpers, host, forceScan);
+            return hostScanInternal(api, host, forceScan);
         } finally {
             activeScanMode.remove();
         }
     }
 
     private static List<RequestResponseWrapper> hostScanInternal(
-            IBurpExtenderCallbacks callbacks,
-            IExtensionHelpers helpers,
+            MontoyaApi api,
             String host,
             boolean forceScan) {
 
@@ -1297,7 +1292,7 @@ private static StorageProfile profileFromCloudKey(String cloudKey) {
                     skipParseVuln = true;
                 } else {
                     DebugLog.debug("DirtyFile(probe): clean path=" + basePath + " host=" + hostName);
-                    boolean fileFound = probeCleanFilePath(callbacks, helpers, hostName, port, useHttps, basePath);
+                    boolean fileFound = probeCleanFilePath(api, hostName, port, useHttps, basePath);
                     if (!fileFound) {
                         skipParseVuln = true;
                         recordDirtyFile404(hostName, port, parentDir, basePath);
@@ -1422,9 +1417,9 @@ DebugLog.debug("hostScan(): suffix filter disabled for active scan. path=" + bas
             DebugLog.debug("hostScan(): skip unreachable host=" + hostName + ", failures=" + getUnreachableCount(hostName));
             return results;
         }
-List<String> probeHeaders = probeResponseHeaders(callbacks, helpers, hostName, port, useHttps, probePath);
+List<String> probeHeaders = probeResponseHeaders(api, hostName, port, useHttps, probePath);
         if (probeHeaders == null || probeHeaders.isEmpty()) {
-            probeHeaders = probeResponseHeaders(callbacks, helpers, hostName, port, useHttps, "/");
+            probeHeaders = probeResponseHeaders(api, hostName, port, useHttps, "/");
         }
 
 StorageProfile profile = StorageDetector.detect(hostName, host, probeHeaders);
@@ -1500,11 +1495,11 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
                     continue;
                 }
                 var parseResult = checkParseVulnerabilityWithCompare(
-                        helpers, callbacks,
+                        api,
                         hostName, port, useHttps,
                         modifiedUrl, null);
                 String message = parseResult.message();
-                IHttpRequestResponse pocResponse = parseResult.response();
+                HttpRequestResponse pocResponse = parseResult.response();
                 if (message != null) {
                     if (!isFindingDisabled(Finding.BUCKET_PARSE)) {
                         String logReqStr = "GET " + originalPath + " HTTP/1.1";
@@ -1545,10 +1540,10 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
                         String requestPath = joinDirAndFile(prefix, putPlan.fileName);
                         String requestStr = method + " " + requestPath + " " + protocol;
                         String requestString = buildRequestString(requestStr, hostName);
-                        IHttpRequestResponse response = sendHttpRequest(helpers, callbacks, hostName, port, useHttps, requestString, putPlan.body);
+                        HttpRequestResponse response = sendHttpRequest(api, hostName, port, useHttps, requestString, putPlan.body);
                         String message = null;
-                        if (response != null && response.getResponse() != null) {
-                            AnalyzerResult ar = analyzer.analyze(helpers, response, profile, "PUT " + requestPath + " HTTP/1.1");
+                        if (response != null && response.response() != null) {
+                            AnalyzerResult ar = analyzer.analyze(response, profile, "PUT " + requestPath + " HTTP/1.1");
                             if (ar.finding() != null) {
                                 if (!isFindingDisabled(ar.finding())) {
                                     found.add(ar.finding());
@@ -1577,10 +1572,9 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
                                 }
                             } else {
                                 // 有响应但无ETag证据 → GET验证文件是否存在
-                                IResponseInfo respInfo = helpers.analyzeResponse(response.getResponse());
-                                int statusCode = respInfo.getStatusCode();
+                                int statusCode = response.response().statusCode();
                                 if (statusCode >= 200 && statusCode < 300
-                                        && verifyPutByGet(helpers, callbacks, hostName, port, useHttps, requestPath, null, putPlan.body)) {
+                                        && verifyPutByGet(api, hostName, port, useHttps, requestPath, null, putPlan.body)) {
                                     // GET确认文件存在，上传成功
                                     found.add(Finding.BUCKET_PUT_UPLOAD);
                                     if ("/".equals(normalizePutPrefix(prefix))) {
@@ -1618,10 +1612,10 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
                         recordPocAttempt(hostName, port, profile.provider(), method, requestPath);
                         String requestStr = method + " " + requestPath + " " + protocol;
                         String requestString = buildRequestString(requestStr, hostName);
-                        IHttpRequestResponse response = sendHttpRequest(helpers, callbacks, hostName, port, useHttps, requestString, "");
+                        HttpRequestResponse response = sendHttpRequest(api, hostName, port, useHttps, requestString, "");
                         String message = null;
-                        if (response != null && response.getResponse() != null) {
-                            AnalyzerResult ar = analyzer.analyze(helpers, response, profile, "GET " + requestPath + " HTTP/1.1");
+                        if (response != null && response.response() != null) {
+                            AnalyzerResult ar = analyzer.analyze(response, profile, "GET " + requestPath + " HTTP/1.1");
                             if (ar.finding() != null) {
                                 if (!isFindingDisabled(ar.finding())) {
                                     found.add(ar.finding());
@@ -1675,19 +1669,14 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
         return buildRequestString(poc, host, null);
     }
 
-    private static String extractOriginalReferer(IExtensionHelpers helpers, IHttpRequestResponse messageInfo) {
-        if (helpers == null || messageInfo == null || messageInfo.getRequest() == null) {
+    private static String extractOriginalReferer(HttpRequestResponse messageInfo) {
+        if (messageInfo == null || messageInfo.request() == null) {
             return null;
         }
         try {
-            IRequestInfo requestInfo = helpers.analyzeRequest(messageInfo);
-            if (requestInfo == null) {
-                return null;
-            }
-            for (String header : requestInfo.getHeaders()) {
-                if (header == null) continue;
-                if (header.toLowerCase(Locale.ROOT).startsWith("referer:")) {
-                    return header.substring(header.indexOf(":") + 1).trim();
+            for (var header : messageInfo.request().headers()) {
+                if (header.name().toLowerCase(Locale.ROOT).equals("referer")) {
+                    return header.value();
                 }
             }
         } catch (Exception ignored) {
@@ -1748,9 +1737,8 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
     /**
      * 发送HTTP请求
      */
-    private static IHttpRequestResponse sendHttpRequest(
-            IExtensionHelpers helpers,
-            IBurpExtenderCallbacks callbacks,
+    private static HttpRequestResponse sendHttpRequest(
+            MontoyaApi api,
             String hostName,
             int targetPort,
             boolean useHttps,
@@ -1780,16 +1768,17 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
                 } catch (Exception ignore) {}
                 DebugLog.debug("sendHttpRequest: url=" + formatFullUrl(proto, hostName, targetPort, path) + " -> " + firstLine);
             }
-            byte[] requestBytes = requestString.getBytes(StandardCharsets.UTF_8);
-            IRequestInfo analyzedRequest = helpers.analyzeRequest(requestBytes);
-            List<String> headers = analyzedRequest.getHeaders();
-            byte[] request = helpers.buildHttpMessage(headers, requestBody.getBytes(StandardCharsets.UTF_8));
 
-            // 构建HTTP服务
-            IHttpService httpService = helpers.buildHttpService(hostName, targetPort, useHttps ? "https" : "http");
+            // 构建 HTTP 请求: requestString (headers) + body
+            HttpService httpService = HttpService.httpService(hostName, targetPort, useHttps);
+            byte[] bodyBytes = requestBody.getBytes(StandardCharsets.UTF_8);
+            String fullRequestStr = requestString + "\r\nContent-Length: " + bodyBytes.length + "\r\n\r\n" + requestBody;
+            byte[] fullRequestBytes = fullRequestStr.getBytes(StandardCharsets.UTF_8);
+            HttpRequest httpRequest = HttpRequest.httpRequest(httpService, ByteArray.byteArray(fullRequestBytes));
+
             // 发送请求并获取响应
-            IHttpRequestResponse response = callbacks.makeHttpRequest(httpService, request);
-            recordReachability(hostName, response != null && response.getResponse() != null);
+            HttpRequestResponse response = api.http().sendRequest(httpRequest);
+            recordReachability(hostName, response != null && response.response() != null);
             return response;
         } catch (Exception e) {
             recordReachability(hostName, false);
@@ -1818,8 +1807,7 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
      *    且 body hash 与原始一致时判定为真实漏洞
      */
     private static ParseCheckResult checkParseVulnerabilityWithCompare(
-            IExtensionHelpers helpers,
-            IBurpExtenderCallbacks callbacks,
+            MontoyaApi api,
             String hostName, int port, boolean useHttps,
             String modifiedUrl, String originalRefererOrNull) {
 
@@ -1833,48 +1821,52 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
         String origReqStr = "GET " + originalUrl + " HTTP/1.1";
         String origReqString = buildRequestString(origReqStr, hostName, originalRefererOrNull)
                 + "\r\nRange: bytes=0-199";
-        IHttpRequestResponse origResp = sendHttpRequest(helpers, callbacks, hostName, port, useHttps, origReqString, "");
-        if (origResp == null || origResp.getResponse() == null) {
+        HttpRequestResponse origResp = sendHttpRequest(api, hostName, port, useHttps, origReqString, "");
+        if (origResp == null || origResp.response() == null) {
             return new ParseCheckResult(null, null);
         }
-        IResponseInfo origInfo = helpers.analyzeResponse(origResp.getResponse());
-        if (origInfo.getStatusCode() < 200 || origInfo.getStatusCode() >= 400) {
+        int origStatusCode = origResp.response().statusCode();
+        if (origStatusCode < 200 || origStatusCode >= 400) {
             return new ParseCheckResult(null, null);
         }
-        String origCT = extractContentType(origInfo.getHeaders());
+        List<String> origHeaderStrings = origResp.response().headers().stream().map(h -> h.name() + ": " + h.value()).collect(java.util.stream.Collectors.toList());
+        String origCT = extractContentType(origHeaderStrings);
         if (origCT == null || origCT.contains("text/html")) {
             return new ParseCheckResult(null, null);
         }
-        byte[] origBody = java.util.Arrays.copyOfRange(origResp.getResponse(), origInfo.getBodyOffset(), origResp.getResponse().length);
+        byte[] origRespBytes = origResp.response().toByteArray().getBytes();
+        byte[] origBody = java.util.Arrays.copyOfRange(origRespBytes, origResp.response().bodyOffset(), origRespBytes.length);
         int origHash = java.util.Arrays.hashCode(origBody);
-        DebugLog.debug("ParseVuln(compare): orig status=" + origInfo.getStatusCode()
+        DebugLog.debug("ParseVuln(compare): orig status=" + origStatusCode
                 + " ct=" + origCT + " hash=" + origHash);
 
         // --- Step 2: POC 请求（带 ?response-content-type=text/html）---
         String pocReqStr = "GET " + modifiedUrl + " HTTP/1.1";
         String pocReqString = buildRequestString(pocReqStr, hostName, originalRefererOrNull)
                 + "\r\nRange: bytes=0-199";
-        IHttpRequestResponse pocResp = sendHttpRequest(helpers, callbacks, hostName, port, useHttps, pocReqString, "");
-        if (pocResp == null || pocResp.getResponse() == null) {
+        HttpRequestResponse pocResp = sendHttpRequest(api, hostName, port, useHttps, pocReqString, "");
+        if (pocResp == null || pocResp.response() == null) {
             return new ParseCheckResult(null, null);
         }
-        IResponseInfo pocInfo = helpers.analyzeResponse(pocResp.getResponse());
-        if (pocInfo.getStatusCode() < 200 || pocInfo.getStatusCode() >= 400) {
+        int pocStatusCode = pocResp.response().statusCode();
+        if (pocStatusCode < 200 || pocStatusCode >= 400) {
             return new ParseCheckResult(null, pocResp);
         }
-        String pocCT = extractContentType(pocInfo.getHeaders());
+        List<String> pocHeaderStrings = pocResp.response().headers().stream().map(h -> h.name() + ": " + h.value()).collect(java.util.stream.Collectors.toList());
+        String pocCT = extractContentType(pocHeaderStrings);
         if (pocCT == null || !pocCT.contains("text/html")) {
             return new ParseCheckResult(null, pocResp);
         }
         // 排除强制下载：Content-Disposition: attachment
         // 某些 CDN/云存储即使返回 text/html，也会强制下载而非渲染，不应视为解析漏洞
-        if (hasHeaderValue(pocInfo.getHeaders(), "content-disposition:", "attachment")) {
+        if (hasHeaderValue(pocHeaderStrings, "content-disposition:", "attachment")) {
             DebugLog.debug("ParseVuln(compare): poc has Content-Disposition: attachment, skip (forced download)");
             return new ParseCheckResult(null, pocResp);
         }
-        byte[] pocBody = java.util.Arrays.copyOfRange(pocResp.getResponse(), pocInfo.getBodyOffset(), pocResp.getResponse().length);
+        byte[] pocRespBytes = pocResp.response().toByteArray().getBytes();
+        byte[] pocBody = java.util.Arrays.copyOfRange(pocRespBytes, pocResp.response().bodyOffset(), pocRespBytes.length);
         int pocHash = java.util.Arrays.hashCode(pocBody);
-        DebugLog.debug("ParseVuln(compare): poc  status=" + pocInfo.getStatusCode()
+        DebugLog.debug("ParseVuln(compare): poc  status=" + pocStatusCode
                 + " ct=" + pocCT + " hash=" + pocHash);
 
         // --- Step 3: hash 比对 ---
@@ -1888,7 +1880,7 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
     }
 
     /** 解析漏洞检测结果。message 非 null 表示漏洞存在，response 为 POC 响应。 */
-    private record ParseCheckResult(String message, IHttpRequestResponse response) {}
+    private record ParseCheckResult(String message, HttpRequestResponse response) {}
 
     /** 从响应头中提取 Content-Type 行（小写）。 */
     private static String extractContentType(List<String> headers) {
@@ -1932,12 +1924,11 @@ if (modifiedUrl != null && !modifiedUrl.trim().isEmpty()) {
     
     /** 发送一次轻量 GET 用于判定目标是否为对象存储（通过响应头特征）。失败则返回空列表。 */
 private static List<String> probeResponseHeaders(
-        IBurpExtenderCallbacks callbacks,
-        IExtensionHelpers helpers,
+        MontoyaApi api,
         String host,
         int port,
         boolean useHttps) {
-    return probeResponseHeaders(callbacks, helpers, host, port, useHttps, "/");
+    return probeResponseHeaders(api, host, port, useHttps, "/");
 }
 
 /**
@@ -1945,14 +1936,13 @@ private static List<String> probeResponseHeaders(
  * @param pathAndQueryOrNull 例如 "/a/b.jpg" 或 "/a/b.jpg?x=1"。为空则使用 "/"
  */
 private static List<String> probeResponseHeaders(
-        IBurpExtenderCallbacks callbacks,
-        IExtensionHelpers helpers,
+        MontoyaApi api,
         String host,
         int port,
         boolean useHttps,
         String pathAndQueryOrNull) {
     try {
-        if (callbacks == null || helpers == null || host == null || host.isEmpty()) {
+        if (api == null || host == null || host.isEmpty()) {
             return Collections.emptyList();
         }
         if (isHostUnreachableBlocked(host)) {
@@ -1964,8 +1954,7 @@ private static List<String> probeResponseHeaders(
             DebugLog.debug("PreProbe(storage): rate limit exceeded for host=" + host + ", skip probe");
             return Collections.emptyList();
         }
-        String protocol = useHttps ? "https" : "http";
-        IHttpService service = helpers.buildHttpService(host, port, protocol);
+        HttpService service = HttpService.httpService(host, port, useHttps);
 
         String path = (pathAndQueryOrNull == null || pathAndQueryOrNull.trim().isEmpty()) ? "/" : pathAndQueryOrNull.trim();
         if (!path.startsWith("/")) {
@@ -1980,21 +1969,20 @@ private static List<String> probeResponseHeaders(
                     "Cache-Control: no-cache\r\n" +
                     "Connection: close\r\n\r\n";
 
-        IHttpRequestResponse rr = callbacks.makeHttpRequest(service, req.getBytes(StandardCharsets.ISO_8859_1));
-        if (rr == null || rr.getResponse() == null) {
+        HttpRequest httpRequest = HttpRequest.httpRequest(service, ByteArray.byteArray(req.getBytes(StandardCharsets.ISO_8859_1)));
+        HttpRequestResponse rr = api.http().sendRequest(httpRequest);
+        if (rr == null || rr.response() == null) {
             recordReachability(host, false);
             return Collections.emptyList();
         }
         recordReachability(host, true);
-        IResponseInfo info = helpers.analyzeResponse(rr.getResponse());
-        if (info == null) {
-            return Collections.emptyList();
-        }
-        List<String> headers = info.getHeaders();
+        List<String> headers = rr.response().headers().stream()
+                .map(h -> h.name() + ": " + h.value())
+                .collect(Collectors.toList());
         try {
             DebugLog.debug("PreProbe(storage): host=" + host +
                     ", path=" + path +
-                    ", status=" + info.getStatusCode() +
+                    ", status=" + rr.response().statusCode() +
                     ", headers.count=" + (headers == null ? 0 : headers.size()));
         } catch (Throwable ignore) {}
 
@@ -2115,27 +2103,69 @@ private static List<String> probeResponseHeaders(
     }
 
     /**
-     * 请求响应包装类
+     * 请求响应包装类 - stores raw bytes extracted from Montoya API types.
      */
     public static class RequestResponseWrapper {
-        private final IHttpRequestResponse requestResponse;
+        private final byte[] requestBytes;
+        private final byte[] responseBytes;
         private final String message;
         private final String hosts;
         private final String provider;
+        // 保存 HttpService 信息，用于重建完整 URL
+        private final String serviceHost;
+        private final int servicePort;
+        private final boolean serviceSecure;
 
-        public RequestResponseWrapper(IHttpRequestResponse requestResponse, String message, String hosts) {
-            this(requestResponse, message, hosts, "");
+        public RequestResponseWrapper(byte[] requestBytes, byte[] responseBytes, String message, String hosts) {
+            this(requestBytes, responseBytes, message, hosts, "", null, 443, true);
         }
 
-        public RequestResponseWrapper(IHttpRequestResponse requestResponse, String message, String hosts, String provider) {
-            this.requestResponse = requestResponse;
+        public RequestResponseWrapper(byte[] requestBytes, byte[] responseBytes, String message, String hosts, String provider) {
+            this(requestBytes, responseBytes, message, hosts, provider, null, 443, true);
+        }
+
+        private RequestResponseWrapper(byte[] requestBytes, byte[] responseBytes, String message, String hosts, String provider,
+                                       String serviceHost, int servicePort, boolean serviceSecure) {
+            this.requestBytes = requestBytes;
+            this.responseBytes = responseBytes;
             this.message = message;
             this.hosts = hosts;
             this.provider = provider;
+            this.serviceHost = serviceHost;
+            this.servicePort = servicePort;
+            this.serviceSecure = serviceSecure;
         }
 
-        public IHttpRequestResponse getRequestResponse() {
-            return requestResponse;
+        /** Construct from Montoya HttpRequestResponse + result message. */
+        public RequestResponseWrapper(HttpRequestResponse response, String message, String hosts) {
+            this(response, message, hosts, "");
+        }
+
+        /** Construct from Montoya HttpRequestResponse + result message + provider. */
+        public RequestResponseWrapper(HttpRequestResponse response, String message, String hosts, String provider) {
+            this.requestBytes = response != null && response.request() != null ? response.request().toByteArray().getBytes() : null;
+            this.responseBytes = response != null && response.response() != null ? response.response().toByteArray().getBytes() : null;
+            this.message = message;
+            this.hosts = hosts;
+            this.provider = provider;
+            // 提取 HttpService 信息
+            if (response != null && response.httpService() != null) {
+                this.serviceHost = response.httpService().host();
+                this.servicePort = response.httpService().port();
+                this.serviceSecure = response.httpService().secure();
+            } else {
+                this.serviceHost = null;
+                this.servicePort = 443;
+                this.serviceSecure = true;
+            }
+        }
+
+        public byte[] getRequestBytes() {
+            return requestBytes;
+        }
+
+        public byte[] getResponseBytes() {
+            return responseBytes;
         }
 
         public String getMessage() {
@@ -2148,6 +2178,31 @@ private static List<String> probeResponseHeaders(
 
         public String getProvider(){
             return provider;
+        }
+
+        /**
+         * Reconstruct a Montoya HttpRequestResponse from the stored bytes, including HttpService.
+         */
+        public HttpRequestResponse getRequestResponse() {
+            HttpRequest req = null;
+            if (requestBytes != null) {
+                if (serviceHost != null) {
+                    HttpService svc = HttpService.httpService(serviceHost, servicePort, serviceSecure);
+                    req = HttpRequest.httpRequest(svc, ByteArray.byteArray(requestBytes));
+                } else {
+                    req = HttpRequest.httpRequest(ByteArray.byteArray(requestBytes));
+                }
+            }
+            HttpResponse res = responseBytes != null ? HttpResponse.httpResponse(ByteArray.byteArray(responseBytes)) : null;
+            return HttpRequestResponse.httpRequestResponse(req, res);
+        }
+
+        /**
+         * Convert this wrapper's data into a PersistentHttpMessage for use with Montoya API.
+         */
+        public PersistentHttpMessage toPersistentHttpMessage() {
+            return new PersistentHttpMessage(requestBytes, responseBytes,
+                    serviceHost != null ? HttpService.httpService(serviceHost, servicePort, serviceSecure) : null);
         }
     }
 

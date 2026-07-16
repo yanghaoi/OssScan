@@ -1,5 +1,23 @@
 package burp;
 
+import burp.api.montoya.BurpExtension;
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.core.ByteArray;
+import burp.api.montoya.core.Registration;
+import burp.api.montoya.http.HttpService;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.responses.HttpResponse;
+import burp.api.montoya.logging.Logging;
+import burp.api.montoya.persistence.PersistedList;
+import burp.api.montoya.persistence.PersistedObject;
+import burp.api.montoya.proxy.ProxyHttpRequestResponse;
+import burp.api.montoya.proxy.http.InterceptedRequest;
+import burp.api.montoya.proxy.http.ProxyRequestHandler;
+import burp.api.montoya.proxy.http.ProxyRequestReceivedAction;
+import burp.api.montoya.ui.UserInterface;
+import burp.api.montoya.ui.editor.HttpRequestEditor;
+import burp.api.montoya.ui.editor.HttpResponseEditor;
 import burp.Utils.Poc_Scan;
 import burp.Utils.DebugLog;
 import burp.Utils.VulnLogger;
@@ -19,6 +37,7 @@ import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
 import java.io.File;
 import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
@@ -29,14 +48,15 @@ import java.util.regex.Pattern;
 
 import burp.Utils.ConfigManager;
 
-public class BurpExtender extends AbstractTableModel implements IBurpExtender, ITab, IMessageEditorController {
+public class BurpExtender extends AbstractTableModel implements BurpExtension {
 
-    private IExtensionHelpers helpers;
-    private static IBurpExtenderCallbacks callbacks;
+    private static MontoyaApi api;
+    private Logging logging;
+    private UserInterface userInterface;
     private PrintWriter stdout;
-    private IMessageEditor HRequestTextEditor;
-    private IMessageEditor HResponseTextEditor;
-    private IHttpRequestResponse currentlyDisplayedItem;
+    private HttpRequestEditor HRequestTextEditor;
+    private HttpResponseEditor HResponseTextEditor;
+    private HttpRequestResponse currentlyDisplayedItem;
 
     // Always return a non-null UI component for ITab (avoid tab missing on init crash)
     private Component mainUi;
@@ -48,12 +68,10 @@ public class BurpExtender extends AbstractTableModel implements IBurpExtender, I
 
     private URLTable Utable;
     private final ExecutorService scanExecutor = Executors.newFixedThreadPool(3);
+    private InitiativeScan initiativeScan;
 
     // 统一配置文件路径：使用 JVM 工作目录并固定为 OssScan_config.json
     public static final String OSS_SCAN_CONFIG_PATH = System.getProperty("user.dir") + File.separator + "OssScan_config.json";
-
-    // Burp 项目级持久化 key（随 .burp 项目文件保存/加载）
-    private static final String EXT_SETTING_PASSIVE = "oss_scan_passive";
 
     // Local config file support
     private Path configFilePath;
@@ -89,7 +107,7 @@ private void saveConfigFile() {
 }
 
 /** Callback from {@link ProxyProcessor} to add scan results to the UI table. */
-private void addScanResult(String sourceUrl, String hosts, String message, String cloudProvider, IHttpRequestResponse requestResponse) {
+private void addScanResult(String sourceUrl, String hosts, String message, String cloudProvider, HttpRequestResponse requestResponse) {
     Udatas.add(new TablesData(Udatas.size() + 1, sourceUrl, hosts, cloudProvider, message, requestResponse));
     ((URLTableModel) Utable.getModel()).fireTableDataChanged();
     savePassiveResults();
@@ -98,17 +116,17 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
     // Allow-ext persistence removed.
 
 
-    public void registerExtenderCallbacks(IBurpExtenderCallbacks iBurpExtenderCallbacks) {
-        callbacks = iBurpExtenderCallbacks;
-
-        this.helpers = callbacks.getHelpers();
+    public void initialize(MontoyaApi montoyaApi) {
+        api = montoyaApi;
+        logging = api.logging();
+        userInterface = api.userInterface();
 
         String buildVer = getBuildVersion();
 
-        callbacks.setExtensionName("OssScan_" + buildVer);
+        api.extension().setName("OssScan_" + buildVer);
 
-        this.stdout = new PrintWriter(callbacks.getStdout(), true);
-        DebugLog.init(callbacks);
+        this.stdout = new PrintWriter(logging.output(), true);
+        DebugLog.init(api);
         DebugLog.info("Extension loaded. Debug=" + DebugLog.isDebug());
 
         // Load shared plugin configuration before building UI
@@ -134,14 +152,14 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
         Utable.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         JScrollPane urlJScrollPane = new JScrollPane(Utable);
         TopAndDown_SplitPane.setTopComponent(urlJScrollPane);
-        HRequestTextEditor = callbacks.createMessageEditor(BurpExtender.this, false);
-        HResponseTextEditor = callbacks.createMessageEditor(BurpExtender.this, false);
+        HRequestTextEditor = userInterface.createHttpRequestEditor();
+        HResponseTextEditor = userInterface.createHttpResponseEditor();
         JSplitPane RqAndRp_SplitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
         RqAndRp_SplitPane.setResizeWeight(0.5);
         JTabbedPane Ltable = new JTabbedPane();
         JTabbedPane Rtable = new JTabbedPane();
-        Ltable.addTab("Request", HRequestTextEditor.getComponent());
-        Rtable.addTab("Response", HResponseTextEditor.getComponent());
+        Ltable.addTab("Request", HRequestTextEditor.uiComponent());
+        Rtable.addTab("Response", HResponseTextEditor.uiComponent());
         RqAndRp_SplitPane.setLeftComponent(Ltable);
         RqAndRp_SplitPane.setRightComponent(Rtable);
         TopAndDown_SplitPane.setBottomComponent(RqAndRp_SplitPane);
@@ -186,7 +204,7 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
         M_JTabbedPane.add("被动扫描", passiveContainer);
 
         // ===== 主动扫描 Tab =====
-        InitiativeScan initiativeScan = new InitiativeScan();
+        initiativeScan = new InitiativeScan();
         JSplitPane jSplitPane = initiativeScan.InitiativeUI();
         M_JTabbedPane.add("主动扫描", jSplitPane);
 
@@ -197,17 +215,26 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
         mainUi = M_JTabbedPane;
 
         // 注册代理监听器（使用 ProxyProcessor 解耦）
-        var proxyListener = new ProxyProcessor(callbacks, helpers, scanExecutor, scanDedup, urlScanDedup,
+        var proxyProcessor = new ProxyProcessor(api, scanExecutor, scanDedup, urlScanDedup,
                 proxyConfig, this::addScanResult, SCAN_TTL_MS,
                 extensionConfig.officialDomainsBlocklist);
-        callbacks.registerProxyListener(proxyListener);
+        api.proxy().registerRequestHandler(proxyProcessor);
+        api.proxy().registerResponseHandler(proxyProcessor);
 
-        // 加载项目级持久化的扫描结果
+        // 注册扩展卸载处理器：扩展卸载时保存数据
+        api.extension().registerUnloadingHandler(() -> {
+            savePassiveResults();
+            if (initiativeScan != null) {
+                initiativeScan.saveActiveResults();
+            }
+        });
+
+        // 加载项目级持久化的扫描结果（从 companion 文件恢复）
         loadPassiveResults();
 
             // Ensure Suite tab is registered after successful init
             try {
-                callbacks.addSuiteTab(this);
+                userInterface.registerSuiteTab("OssScan", mainUi);
             } catch (Throwable ignored) {}
 
         } catch (Throwable t) {
@@ -219,7 +246,7 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
             mainUi = new JScrollPane(ta);
 
             try {
-                callbacks.addSuiteTab(this);
+                userInterface.registerSuiteTab("OssScan", mainUi);
             } catch (Throwable ignored) {}
         }
     }
@@ -383,70 +410,93 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
             clipboard.setContents(selection, null);
         }
 
-        private String buildFullRequestUrl(IHttpRequestResponse requestResponse) {
-            if (requestResponse == null) {
+        private String buildFullRequestUrl(HttpRequestResponse requestResponse) {
+            if (requestResponse == null || requestResponse.request() == null) {
+                stdout.println("[buildFullRequestUrl] null request");
                 return null;
             }
 
+            // 优先尝试从 request.url() 获取完整 URL
             try {
-                IRequestInfo requestInfo = helpers.analyzeRequest(requestResponse);
-                if (requestInfo != null && requestInfo.getUrl() != null) {
-                    java.net.URL url = requestInfo.getUrl();
-                    if (url.getProtocol() != null && url.getHost() != null) {
-                        return url.toString();
-                    }
+                String url = requestResponse.request().url();
+                stdout.println("[buildFullRequestUrl] url() returned: " + url);
+                // url() 可能只返回路径（没有 HttpService 时），需要判断是否是完整 URL
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    return url;
                 }
-            } catch (Exception ignored) {
+                stdout.println("[buildFullRequestUrl] url() returned path only, will try to construct full URL");
+            } catch (Exception e) {
+                stdout.println("[buildFullRequestUrl] url() failed: " + e.getMessage());
             }
 
-            IHttpService httpService = requestResponse.getHttpService();
-            if (httpService == null) {
-                return null;
-            }
-
+            // 从请求行 + HttpService/Host 头拼接完整 URL
             try {
-                byte[] request = requestResponse.getRequest();
-                String requestString = new String(request, "UTF-8");
+                ByteArray requestBytes = requestResponse.request().toByteArray();
+                String requestString = requestBytes.toString();
                 String[] lines = requestString.split("\r\n");
                 if (lines.length == 0) {
+                    stdout.println("[buildFullRequestUrl] empty request lines");
                     return null;
                 }
                 String[] parts = lines[0].split(" ");
                 if (parts.length < 2) {
+                    stdout.println("[buildFullRequestUrl] invalid first line: " + lines[0]);
                     return null;
                 }
                 String path = parts[1];
-                String protocol = httpService.getProtocol();
-                if (protocol == null || protocol.trim().isEmpty()) {
-                    protocol = (httpService.getPort() == 443 || httpService.getPort() == 8443) ? "https" : "http";
+                if (!path.startsWith("/")) path = "/" + path;
+                stdout.println("[buildFullRequestUrl] path=" + path + ", firstLine=" + lines[0]);
+
+                // 优先使用 HttpService
+                String host;
+                int port;
+                boolean secure;
+                HttpService httpService = requestResponse.httpService();
+                if (httpService != null) {
+                    host = httpService.host();
+                    port = httpService.port();
+                    secure = httpService.secure();
+                    stdout.println("[buildFullRequestUrl] using httpService: host=" + host + ", port=" + port + ", secure=" + secure);
+                } else {
+                    // 回退：从 Host 请求头解析主机名
+                    String hostHeader = parseHostHeader(lines);
+                    stdout.println("[buildFullRequestUrl] httpService=null, hostHeader=" + (hostHeader != null ? hostHeader : "null"));
+                    if (hostHeader == null) {
+                        stdout.println("[buildFullRequestUrl] no host header, returning path only: " + path);
+                        return path;
+                    }
+                    host = hostHeader;
+                    port = 443;
+                    secure = true;
                 }
-                int port = httpService.getPort();
-                boolean defaultPort = ("https".equalsIgnoreCase(protocol) && port == 443) || ("http".equalsIgnoreCase(protocol) && port == 80);
-                String hostPort = defaultPort ? httpService.getHost() : (httpService.getHost() + ":" + port);
-                if (!path.startsWith("/")) {
-                    path = "/" + path;
-                }
-                return protocol + "://" + hostPort + path;
-            } catch (Exception ignored) {
+
+                String protocol = secure ? "https" : "http";
+                boolean defaultPort = (secure && port == 443) || (!secure && port == 80);
+                String hostPort = defaultPort ? host : (host + ":" + port);
+                String result = protocol + "://" + hostPort + path;
+                stdout.println("[buildFullRequestUrl] result=" + result);
+                return result;
+            } catch (Exception e) {
+                stdout.println("[buildFullRequestUrl] exception: " + e.getMessage());
                 return null;
             }
         }
-    }
-    @Override
-    public IHttpService getHttpService() {
-        return currentlyDisplayedItem == null ? null : currentlyDisplayedItem.getHttpService();
-    }
 
-    @Override
-    public byte[] getRequest() {
-        return currentlyDisplayedItem == null ? null : currentlyDisplayedItem.getRequest();
+        /** 从 HTTP 请求头中提取 Host 值（不含端口权威判断，只取原始值） */
+        private String parseHostHeader(String[] lines) {
+            for (String line : lines) {
+                if (line == null) continue;
+                String lower = line.toLowerCase(Locale.ROOT).trim();
+                if (lower.startsWith("host:")) {
+                    String val = line.substring(line.indexOf(':') + 1).trim();
+                    stdout.println("[parseHostHeader] found host=" + val);
+                    return val;
+                }
+            }
+            stdout.println("[parseHostHeader] no host header found");
+            return null;
+        }
     }
-
-    @Override
-    public byte[] getResponse() {
-        return currentlyDisplayedItem == null ? null : currentlyDisplayedItem.getResponse();
-    }
-
     //存储每行数据
     public static class TablesData {
         final int id;
@@ -454,9 +504,9 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
         final String url;
         final String cloud;
         final String issue;
-        final IHttpRequestResponse requestResponse;
+        final HttpRequestResponse requestResponse;
 
-        public TablesData(int id, String source, String url, String cloud, String issue, IHttpRequestResponse requestResponse) {
+        public TablesData(int id, String source, String url, String cloud, String issue, HttpRequestResponse requestResponse) {
             this.id = id;
             this.source = source;
             this.url = url;
@@ -610,61 +660,61 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
             BurpExtender.TablesData dataEntry = model.Udatas.get(convertRowIndexToModel(row));
 
             if (dataEntry != null && dataEntry.requestResponse != null) {
-                HRequestTextEditor.setMessage(dataEntry.requestResponse.getRequest(), true);
-                HResponseTextEditor.setMessage(dataEntry.requestResponse.getResponse(), false);
-                currentlyDisplayedItem = dataEntry.requestResponse;
+                HttpRequestResponse rr = dataEntry.requestResponse;
+                if (rr.request() != null) {
+                    HRequestTextEditor.setRequest(rr.request());
+                }
+                if (rr.response() != null) {
+                    HResponseTextEditor.setResponse(rr.response());
+                }
+                currentlyDisplayedItem = rr;
             }
         }
     }
-    public static IBurpExtenderCallbacks getCallbacks() {
-        return callbacks;
-    }
-
-    public static IExtensionHelpers getHelpers() {
-        return callbacks.getHelpers();
-    }
-
-    // 返回 Tab 的名字
-    public String getTabCaption() {
-        return "OssScan";
-    }
-
-    // 返回 UI 的主界面变量
-    public Component getUiComponent() {
-        return mainUi;
+    public static MontoyaApi getApi() {
+        return api;
     }
 
     // ========== 项目级扫描结果持久化（被动扫描） ==========
+    // 使用 Montoya API 原生 PersistedObject API，
+    // 通过 setHttpRequestResponse / setChildObject / PersistedList 存储，
+    // 数据自动跟随 .burp 项目文件保存/加载，实现项目级隔离。
+
+    private PersistedObject extensionData() {
+        return api.persistence().extensionData();
+    }
 
     private void savePassiveResults() {
         try {
-            if (callbacks == null) return;
-            StringBuilder sb = new StringBuilder();
-            sb.append("[\n");
+            if (api == null) return;
+            // 清理旧数据
+            PersistedList<String> oldIndex = extensionData().getStringList("passive_index");
+            if (oldIndex != null) {
+                for (String key : oldIndex) {
+                    extensionData().deleteChildObject(key);
+                }
+                extensionData().deleteStringList("passive_index");
+            }
+
+            // 写入新数据
+            PersistedList<String> indexList = PersistedList.persistedStringList();
             for (int i = 0; i < Udatas.size(); i++) {
                 TablesData d = Udatas.get(i);
-                sb.append("  {\n");
-                sb.append("    \"source\": ").append(jsonEscape(d.source)).append(",\n");
-                sb.append("    \"url\": ").append(jsonEscape(d.url)).append(",\n");
-                sb.append("    \"cloud\": ").append(jsonEscape(d.cloud)).append(",\n");
-                sb.append("    \"issue\": ").append(jsonEscape(d.issue)).append("\n");
-                if (d.requestResponse != null && d.requestResponse.getHttpService() != null) {
-                    IHttpService svc = d.requestResponse.getHttpService();
-                    byte[] req = d.requestResponse.getRequest();
-                    byte[] resp = d.requestResponse.getResponse();
-                    sb.append(",\n");
-                    sb.append("    \"host\": ").append(jsonEscape(svc.getHost())).append(",\n");
-                    sb.append("    \"port\": ").append(svc.getPort()).append(",\n");
-                    sb.append("    \"protocol\": ").append(jsonEscape(svc.getProtocol())).append(",\n");
-                    sb.append("    \"request\": \"").append(req != null ? Base64.getEncoder().encodeToString(req) : "").append("\",\n");
-                    sb.append("    \"response\": \"").append(resp != null ? Base64.getEncoder().encodeToString(resp) : "").append("\"\n");
+                String key = "passive_" + i;
+
+                PersistedObject obj = PersistedObject.persistedObject();
+                obj.setString("source", d.source);
+                obj.setString("url", d.url);
+                obj.setString("cloud", d.cloud);
+                obj.setString("issue", d.issue);
+                if (d.requestResponse != null) {
+                    obj.setHttpRequestResponse("http", d.requestResponse);
                 }
-                sb.append("  }");
-                if (i < Udatas.size() - 1) sb.append(",");
-                sb.append("\n");
+
+                extensionData().setChildObject(key, obj);
+                indexList.add(key);
             }
-            sb.append("]\n");
-            callbacks.saveExtensionSetting(EXT_SETTING_PASSIVE, sb.toString());
+            extensionData().setStringList("passive_index", indexList);
         } catch (Throwable t) {
             DebugLog.debug("savePassiveResults failed: " + t.getMessage());
         }
@@ -672,35 +722,21 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
 
     private void loadPassiveResults() {
         try {
-            if (callbacks == null) return;
-            String json = callbacks.loadExtensionSetting(EXT_SETTING_PASSIVE);
-            if (json == null || json.trim().isEmpty() || json.trim().equals("[]")) return;
+            if (api == null) return;
+            PersistedList<String> indexList = extensionData().getStringList("passive_index");
+            if (indexList == null || indexList.isEmpty()) return;
 
             Udatas.clear();
-            Pattern objPattern = Pattern.compile("\\{[^}]+\\}", Pattern.DOTALL);
-            Matcher matcher = objPattern.matcher(json);
+            for (String key : indexList) {
+                PersistedObject obj = extensionData().getChildObject(key);
+                if (obj == null) continue;
 
-            while (matcher.find()) {
-                String obj = matcher.group();
-                String source = extractJsonStr(obj, "source");
-                String url = extractJsonStr(obj, "url");
-                String cloud = extractJsonStr(obj, "cloud");
-                String issue = extractJsonStr(obj, "issue");
-                String host = extractJsonStr(obj, "host");
-                int port = extractJsonInt(obj, "port", 443);
-                String protocol = extractJsonStr(obj, "protocol");
-                String reqB64 = extractJsonStr(obj, "request");
-                String respB64 = extractJsonStr(obj, "response");
+                String source = obj.getString("source");
+                String url = obj.getString("url");
+                String cloud = obj.getString("cloud");
+                String issue = obj.getString("issue");
+                HttpRequestResponse rr = obj.getHttpRequestResponse("http");
 
-                byte[] request = (reqB64 == null || reqB64.isEmpty()) ? null : Base64.getDecoder().decode(reqB64);
-                byte[] response = (respB64 == null || respB64.isEmpty()) ? null : Base64.getDecoder().decode(respB64);
-
-                IHttpService httpService = null;
-                if (host != null && !host.isEmpty()) {
-                    httpService = new PersistentHttpMessage.Service(host, port, protocol != null ? protocol : "http");
-                }
-
-                IHttpRequestResponse rr = new PersistentHttpMessage(request, response, httpService);
                 Udatas.add(new TablesData(Udatas.size() + 1,
                         source != null ? source : "",
                         url != null ? url : "",
@@ -714,6 +750,8 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
             DebugLog.debug("loadPassiveResults failed: " + t.getMessage());
         }
     }
+
+
 
     private static String extractJsonStr(String json, String key) {
         try {

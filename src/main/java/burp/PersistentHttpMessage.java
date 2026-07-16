@@ -1,71 +1,58 @@
 package burp;
 
-/**
- * 可持久化的 IHttpRequestResponse 实现。
- * 用于在加载 Burp 项目时，从保存的字节数据重建 HTTP 请求/响应对象。
- */
-public class PersistentHttpMessage implements IHttpRequestResponse {
-    private byte[] request;
-    private byte[] response;
-    private IHttpService httpService;
-    private String comment;
-    private String highlight;
+import burp.api.montoya.core.ByteArray;
+import burp.api.montoya.http.HttpService;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.responses.HttpResponse;
 
-    public PersistentHttpMessage(byte[] request, byte[] response, IHttpService httpService) {
+/**
+ * 可持久化的 HTTP 消息数据容器，不依赖旧版 Burp Extender API。
+ * 用于在扩展加载时从保存的字节数据重建 HTTP 请求/响应对象。
+ * <p>
+ * Migration note: This replaces the old IHttpRequestResponse / IHttpService
+ * implementation with a Montoya API compatible POJO.
+ */
+public class PersistentHttpMessage {
+    private final byte[] request;
+    private final byte[] response;
+    private final HttpService httpService;
+
+    public PersistentHttpMessage(byte[] request, byte[] response, HttpService httpService) {
         this.request = request;
         this.response = response;
         this.httpService = httpService;
     }
 
-    @Override
     public byte[] getRequest() { return request; }
 
-    @Override
-    public void setRequest(byte[] message) { this.request = message; }
-
-    @Override
     public byte[] getResponse() { return response; }
 
-    @Override
-    public void setResponse(byte[] message) { this.response = message; }
+    public HttpService getHttpService() { return httpService; }
 
-    @Override
-    public String getComment() { return comment; }
-
-    @Override
-    public void setComment(String comment) { this.comment = comment; }
-
-    @Override
-    public String getHighlight() { return highlight; }
-
-    @Override
-    public void setHighlight(String color) { this.highlight = color; }
-
-    @Override
-    public IHttpService getHttpService() { return httpService; }
-
-    @Override
-    public void setHttpService(IHttpService httpService) { this.httpService = httpService; }
-
-    /** 可持久化的 IHttpService 实现。 */
-    public static class Service implements IHttpService {
-        private final String host;
-        private final int port;
-        private final String protocol;
-
-        public Service(String host, int port, String protocol) {
-            this.host = host;
-            this.port = port;
-            this.protocol = protocol;
+    /**
+     * Convert the raw request bytes into a Montoya HttpRequest.
+     */
+    public HttpRequest toHttpRequest() {
+        if (request == null) return null;
+        if (httpService != null) {
+            return HttpRequest.httpRequest(httpService, ByteArray.byteArray(request));
         }
+        return HttpRequest.httpRequest(ByteArray.byteArray(request));
+    }
 
-        @Override
-        public String getHost() { return host; }
+    /**
+     * Convert the raw response bytes into a Montoya HttpResponse.
+     */
+    public HttpResponse toHttpResponse() {
+        if (response == null) return null;
+        return HttpResponse.httpResponse(ByteArray.byteArray(response));
+    }
 
-        @Override
-        public int getPort() { return port; }
-
-        @Override
-        public String getProtocol() { return protocol; }
+    /**
+     * Build a Montoya HttpRequestResponse from the stored data.
+     */
+    public HttpRequestResponse toHttpRequestResponse() {
+        return HttpRequestResponse.httpRequestResponse(toHttpRequest(), toHttpResponse());
     }
 }

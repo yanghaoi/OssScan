@@ -6,6 +6,20 @@ import burp.Utils.Poc_Scan;
 import burp.Utils.ScanDedup;
 import burp.Utils.VulnLogger;
 
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.http.HttpService;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.responses.HttpResponse;
+import burp.api.montoya.proxy.http.InterceptedRequest;
+import burp.api.montoya.proxy.http.InterceptedResponse;
+import burp.api.montoya.proxy.http.ProxyRequestHandler;
+import burp.api.montoya.proxy.http.ProxyRequestReceivedAction;
+import burp.api.montoya.proxy.http.ProxyRequestToBeSentAction;
+import burp.api.montoya.proxy.http.ProxyResponseHandler;
+import burp.api.montoya.proxy.http.ProxyResponseReceivedAction;
+import burp.api.montoya.proxy.http.ProxyResponseToBeSentAction;
+
 import javax.swing.*;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -16,16 +30,19 @@ import java.util.regex.Pattern;
 import static burp.Utils.Date_tidy.mergeMaps;
 
 /**
- * Extracted proxy message processor from {@link BurpExtender}.
+ * Montoya API proxy processor for OSS Scan.
  * <p>
- * Handles the core scanning pipeline: suffix gating → cloud host extraction →
- * dedup → async POC scanning → UI update.
+ * Handles the core scanning pipeline: suffix gating -> cloud host extraction ->
+ * dedup -> async POC scanning -> UI update.
+ * <p>
+ * Implements both {@link ProxyRequestHandler} and {@link ProxyResponseHandler}
+ * to cover request-hostname and response-header/body extraction paths.
  */
-public class ProxyProcessor implements IProxyListener {
+public class ProxyProcessor implements ProxyRequestHandler, ProxyResponseHandler {
 
     @FunctionalInterface
     public interface UIUpdateCallback {
-        void addResult(String sourceUrl, String hosts, String message, String cloudProvider, IHttpRequestResponse requestResponse);
+        void addResult(String sourceUrl, String hosts, String message, String cloudProvider, HttpRequestResponse requestResponse);
     }
 
     /** Mutable scan configuration shared with the UI. */
@@ -34,8 +51,7 @@ public class ProxyProcessor implements IProxyListener {
         public boolean scanResponseBodyForNonFileRequests = false;
     }
 
-    private final IBurpExtenderCallbacks callbacks;
-    private final IExtensionHelpers helpers;
+    private final MontoyaApi api;
     private final ExecutorService scanExecutor;
     private final ScanDedup scanDedup;
     private final ScanDedup urlScanDedup;
@@ -52,12 +68,11 @@ public class ProxyProcessor implements IProxyListener {
     // Max response body size to extract URLs from (200 KB)
     private static final int MAX_RESPONSE_BODY_BYTES = 200 * 1024;
 
-    public ProxyProcessor(IBurpExtenderCallbacks callbacks, IExtensionHelpers helpers,
+    public ProxyProcessor(MontoyaApi api,
                           ExecutorService scanExecutor, ScanDedup scanDedup, ScanDedup urlScanDedup,
                           Config config, UIUpdateCallback uiCallback, long scanTtlMs,
                           Set<String> officialDomainsBlocklist) {
-        this.callbacks = callbacks;
-        this.helpers = helpers;
+        this.api = api;
         this.scanExecutor = scanExecutor;
         this.scanDedup = scanDedup;
         this.urlScanDedup = urlScanDedup;
@@ -69,123 +84,222 @@ public class ProxyProcessor implements IProxyListener {
                 : Collections.unmodifiableSet(new HashSet<>(officialDomainsBlocklist));
     }
 
+    // ========================================================================
+    // ProxyRequestHandler
+    // ========================================================================
+
     @Override
-    public void processProxyMessage(boolean messageIsRequest, IInterceptedProxyMessage message) {
+    public ProxyRequestReceivedAction handleRequestReceived(InterceptedRequest interceptedRequest) {
         if (!Poc_Scan.isMasterEnabled()) {
-            return;
+            return ProxyRequestReceivedAction.continueWith(interceptedRequest);
         }
-        var messageInfo = message.getMessageInfo();
-        if (messageInfo == null) return;
 
-        var analyzeRequest = helpers.analyzeRequest(messageInfo);
-        if (analyzeRequest == null || analyzeRequest.getUrl() == null) return;
+        HttpRequest request = interceptedRequest;
+        HttpService httpService = request.httpService();
+        if (httpService == null) {
+            return ProxyRequestReceivedAction.continueWith(request);
+        }
 
-        String sourceUrl = analyzeRequest.getUrl().toString();
-        var httpService = messageInfo.getHttpService();
-        if (httpService == null) return;
-
-        String hostName = httpService.getHost();
-        URL url = analyzeRequest.getUrl();
-        String path = url.getPath();
+        String hostName = httpService.host();
+        String path = request.path();
+        String sourceUrl = request.url();
 
         int lastDotIndex = path.lastIndexOf('.');
         boolean isTargetFile = (lastDotIndex != -1 && lastDotIndex < path.length() - 1);
-        String stage = messageIsRequest ? "request" : "response";
-        boolean allowResponseScanForNonFile = (!isTargetFile && !messageIsRequest && config.scanResponseBodyForNonFileRequests);
 
-        // Step-1: 后缀门控
-        if (!isTargetFile && !allowResponseScanForNonFile) {
-            DebugLog.debug("Gate(ext): skip (NO_EXTENSION) stage=" + stage + " path=" + path);
-            return;
+        // Step-1: suffix gate -- request path must have a file extension
+        if (!isTargetFile) {
+            DebugLog.debug("Gate(ext): skip (NO_EXTENSION) stage=request path=" + path);
+            return ProxyRequestReceivedAction.continueWith(request);
         }
 
-        // Step-2: 提取候选云存储地址
-        var requestData = new HashMap<String, ArrayList<String>>();
-        var headersData = new HashMap<String, ArrayList<String>>();
-        var responseData = new HashMap<String, ArrayList<String>>();
-        String responseString = null;
-
-        if (messageIsRequest) {
-            requestData = Date_tidy.extractCloudHosts(hostName);
-        } else {
-            var extractResult = extractFromResponse(messageInfo, hostName, isTargetFile);
-            headersData = extractResult.headers;
-            responseString = extractResult.bodyString;
-            responseData = extractResult.bodyHosts;
+        // Step-2: extract candidate cloud storage addresses from hostname
+        var requestData = Date_tidy.extractCloudHosts(hostName);
+        if (requestData.isEmpty()) {
+            return ProxyRequestReceivedAction.continueWith(request);
         }
 
-        // 合并
-        var couldHashMap = new HashMap<String, ArrayList<String>>();
-        mergeMaps(couldHashMap, requestData);
-        mergeMaps(couldHashMap, headersData);
-        mergeMaps(couldHashMap, responseData);
-
-        // 响应体 URL 提取
-        if (!messageIsRequest && responseString != null && config.scanResponseBodyForNonFileRequests) {
-            extractResponseUrls(responseString, hostName, sourceUrl, messageInfo, shouldExtractResponseBody(isTargetFile));
-        }
-
-        // 官方域名过滤
+        // Filter official domains
         if (!config.scanOfficialDomains) {
-            filterOfficialDomains(couldHashMap);
-            if (couldHashMap.isEmpty()) {
+            filterOfficialDomains(requestData);
+            if (requestData.isEmpty()) {
                 DebugLog.debug("Gate(candidates): all filtered (official domains blocked)");
-                return;
+                return ProxyRequestReceivedAction.continueWith(request);
             }
         }
 
-        if (couldHashMap.isEmpty()) return;
-
-        // 解析云存储厂商展示名称
-        String cloudProvider = resolveCloudProvider(couldHashMap);
-
-        String fullUrl = url.toString();
-        String dedupKey = buildDedupKey(couldHashMap);
-        if (!scanDedup.trySubmit(dedupKey)) {
-            DebugLog.debug("Dedup: skip (TTL " + (scanTtlMs / 1000) + "s) key=" + dedupKey);
-            return;
+        if (requestData.isEmpty()) {
+            return ProxyRequestReceivedAction.continueWith(request);
         }
 
-        // 异步扫描
+        // Resolve cloud provider display name
+        String cloudProvider = resolveCloudProvider(requestData);
+        String dedupKey = buildDedupKey(requestData);
+        if (!scanDedup.trySubmit(dedupKey)) {
+            DebugLog.debug("Dedup: skip (TTL " + (scanTtlMs / 1000) + "s) key=" + dedupKey);
+            return ProxyRequestReceivedAction.continueWith(request);
+        }
+
+        // Async scan
+        HttpRequestResponse requestResponse = HttpRequestResponse.httpRequestResponse(request, null);
         scanExecutor.submit(() -> {
-            var wrappers = Poc_Scan.buildHttpServiceFromUrl(callbacks, helpers, couldHashMap, messageInfo, fullUrl);
+            // NOTE: Poc_Scan.buildHttpServiceFromUrl will need to be updated to
+            // accept MontoyaApi + HttpRequestResponse instead of old API types.
+            var wrappers = Poc_Scan.buildHttpServiceFromUrl(
+                    api,
+                    requestData,
+                    requestResponse,
+                    sourceUrl
+            );
             SwingUtilities.invokeLater(() -> {
                 for (var rr : wrappers) {
                     String msg = rr.getMessage();
                     String hosts = rr.getHosts();
                     if (msg != null && !msg.isEmpty()) {
-                        // 使用扫描结果的 host 重新检测厂商（更准确，Poc_Scan 内部已预探测过）
                         String provider = resolveProviderFromScan(hosts, cloudProvider, rr.getRequestResponse());
-                        if (provider.isEmpty()) provider = cloudProvider; // fallback
+                        if (provider.isEmpty()) provider = cloudProvider;
                         uiCallback.addResult(sourceUrl, hosts, msg, provider, rr.getRequestResponse());
                     }
                 }
             });
         });
+
+        return ProxyRequestReceivedAction.continueWith(request);
     }
 
+    @Override
+    public ProxyRequestToBeSentAction handleRequestToBeSent(InterceptedRequest interceptedRequest) {
+        return ProxyRequestToBeSentAction.continueWith(interceptedRequest);
+    }
+
+    // ========================================================================
+    // ProxyResponseHandler
+    // ========================================================================
+
+    @Override
+    public ProxyResponseReceivedAction handleResponseReceived(InterceptedResponse interceptedResponse) {
+        if (!Poc_Scan.isMasterEnabled()) {
+            return ProxyResponseReceivedAction.continueWith(interceptedResponse);
+        }
+
+        HttpRequest request = interceptedResponse.request();
+        HttpResponse response = interceptedResponse;
+        HttpService httpService = request.httpService();
+        if (httpService == null) {
+            return ProxyResponseReceivedAction.continueWith(response);
+        }
+
+        String hostName = httpService.host();
+        String path = request.path();
+        String sourceUrl = request.url();
+
+        int lastDotIndex = path.lastIndexOf('.');
+        boolean isTargetFile = (lastDotIndex != -1 && lastDotIndex < path.length() - 1);
+        boolean allowResponseScanForNonFile = (!isTargetFile && config.scanResponseBodyForNonFileRequests);
+
+        // Step-1: suffix gate
+        if (!isTargetFile && !allowResponseScanForNonFile) {
+            DebugLog.debug("Gate(ext): skip (NO_EXTENSION) stage=response path=" + path);
+            return ProxyResponseReceivedAction.continueWith(response);
+        }
+
+        // Step-2: extract candidate cloud storage addresses from response
+        var extractResult = extractFromResponse(response, hostName, isTargetFile);
+
+        // Step-3: merge
+        var couldHashMap = new HashMap<String, ArrayList<String>>();
+        mergeMaps(couldHashMap, extractResult.headers);
+        mergeMaps(couldHashMap, extractResult.bodyHosts);
+
+        // Response body URL extraction (for non-file requests)
+        if (extractResult.bodyString != null && config.scanResponseBodyForNonFileRequests) {
+            HttpRequestResponse reqResp = HttpRequestResponse.httpRequestResponse(request, response);
+            extractResponseUrls(extractResult.bodyString, hostName, sourceUrl, reqResp, shouldExtractResponseBody(isTargetFile));
+        }
+
+        // Official domain filtering
+        if (!config.scanOfficialDomains) {
+            filterOfficialDomains(couldHashMap);
+            if (couldHashMap.isEmpty()) {
+                DebugLog.debug("Gate(candidates): all filtered (official domains blocked)");
+                return ProxyResponseReceivedAction.continueWith(response);
+            }
+        }
+
+        if (couldHashMap.isEmpty()) {
+            return ProxyResponseReceivedAction.continueWith(response);
+        }
+
+        // Resolve cloud provider display name
+        String cloudProvider = resolveCloudProvider(couldHashMap);
+        String dedupKey = buildDedupKey(couldHashMap);
+        if (!scanDedup.trySubmit(dedupKey)) {
+            DebugLog.debug("Dedup: skip (TTL " + (scanTtlMs / 1000) + "s) key=" + dedupKey);
+            return ProxyResponseReceivedAction.continueWith(response);
+        }
+
+        // Async scan
+        HttpRequestResponse requestResponse = HttpRequestResponse.httpRequestResponse(request, response);
+        scanExecutor.submit(() -> {
+            var wrappers = Poc_Scan.buildHttpServiceFromUrl(
+                    api,
+                    couldHashMap,
+                    requestResponse,
+                    sourceUrl
+            );
+            SwingUtilities.invokeLater(() -> {
+                for (var rr : wrappers) {
+                    String msg = rr.getMessage();
+                    String hosts = rr.getHosts();
+                    if (msg != null && !msg.isEmpty()) {
+                        String provider = resolveProviderFromScan(hosts, cloudProvider, rr.getRequestResponse());
+                        if (provider.isEmpty()) provider = cloudProvider;
+                        uiCallback.addResult(sourceUrl, hosts, msg, provider, rr.getRequestResponse());
+                    }
+                }
+            });
+        });
+
+        return ProxyResponseReceivedAction.continueWith(response);
+    }
+
+    @Override
+    public ProxyResponseToBeSentAction handleResponseToBeSent(InterceptedResponse interceptedResponse) {
+        return ProxyResponseToBeSentAction.continueWith(interceptedResponse);
+    }
+
+    // ========================================================================
+    // Internal helpers
+    // ========================================================================
+
     /** Extract cloud storage hints from response headers and body. */
-    private ResponseExtractResult extractFromResponse(IHttpRequestResponse messageInfo, String hostName, boolean isTargetFile) {
+    private ResponseExtractResult extractFromResponse(HttpResponse response, String hostName, boolean isTargetFile) {
         var headersData = new HashMap<String, ArrayList<String>>();
-        var responseData = new HashMap<String, ArrayList<String>>();
+        var bodyHosts = new HashMap<String, ArrayList<String>>();
         String responseString = null;
 
         try {
-            var analyzeResponse = helpers.analyzeResponse(messageInfo.getResponse());
-            var headers = analyzeResponse.getHeaders();
-            headersData = Date_tidy.extractHeaders(headers, hostName);
+            // Convert Montoya HttpHeader list to header strings for Date_tidy
+            List<String> headerStrings = new ArrayList<>();
+            for (var header : response.headers()) {
+                headerStrings.add(header.name() + ": " + header.value());
+            }
+            headersData = Date_tidy.extractHeaders(headerStrings, hostName);
 
             boolean shouldExtractBody = shouldExtractResponseBody(isTargetFile);
-            if (shouldExtractBody && messageInfo.getResponse() != null) {
-                responseString = new String(messageInfo.getResponse(), "UTF-8");
-                responseString = responseString.replace("\\/", "/");
-                responseData = Date_tidy.extractCloudHosts(responseString);
+            if (shouldExtractBody) {
+                byte[] raw = response.toByteArray().getBytes();
+                if (raw != null && raw.length > 0 && raw.length <= MAX_RESPONSE_BODY_BYTES) {
+                    responseString = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+                    responseString = responseString.replace("\\/", "/");
+                    bodyHosts = Date_tidy.extractCloudHosts(responseString);
+                }
             }
         } catch (Exception ignored) {
             // ignore parse errors
         }
 
-        return new ResponseExtractResult(headersData, responseString, responseData);
+        return new ResponseExtractResult(headersData, responseString, bodyHosts);
     }
 
     private record ResponseExtractResult(
@@ -201,7 +315,7 @@ public class ProxyProcessor implements IProxyListener {
 
     /** Extract file URLs from response body and submit for scanning. */
     private void extractResponseUrls(String responseString, String hostName, String sourceUrl,
-                                     IHttpRequestResponse messageInfo, boolean shouldExtractBody) {
+                                     HttpRequestResponse requestResponse, boolean shouldExtractBody) {
         try {
             String normalizedBody = responseString.replace("\\/", "/");
             var matcher = ABS_URL_PATTERN.matcher(normalizedBody);
@@ -228,7 +342,12 @@ public class ProxyProcessor implements IProxyListener {
                     single.put("Generic", list);
 
                     scanExecutor.submit(() -> {
-                        var wrappers = Poc_Scan.buildHttpServiceFromUrl(callbacks, helpers, single, messageInfo, urlStr);
+                        var wrappers = Poc_Scan.buildHttpServiceFromUrl(
+                                api,
+                                single,
+                                requestResponse,
+                                urlStr
+                        );
                         SwingUtilities.invokeLater(() -> {
                             for (var rr : wrappers) {
                                 var rrResponse = rr.getRequestResponse();
@@ -248,15 +367,18 @@ public class ProxyProcessor implements IProxyListener {
     }
 
     /** Determine cloud provider from the scan result's response headers, host, or fallback. */
-    private String resolveProviderFromScan(String hosts, String fallbackProvider, IHttpRequestResponse response) {
+    private String resolveProviderFromScan(String hosts, String fallbackProvider, HttpRequestResponse response) {
         if (hosts == null || hosts.isEmpty()) return fallbackProvider;
 
         // 1) Try from scan response headers (most reliable for CNAME domains)
-        if (response != null && response.getResponse() != null) {
+        if (response != null && response.response() != null) {
             try {
-                var info = helpers.analyzeResponse(response.getResponse());
-                if (info != null && info.getHeaders() != null) {
-                    var fromHeaders = Date_tidy.extractHeaders(info.getHeaders(), hosts);
+                List<String> headerStrings = new ArrayList<>();
+                for (var header : response.response().headers()) {
+                    headerStrings.add(header.name() + ": " + header.value());
+                }
+                if (!headerStrings.isEmpty()) {
+                    var fromHeaders = Date_tidy.extractHeaders(headerStrings, hosts);
                     if (fromHeaders != null && !fromHeaders.isEmpty()) {
                         String key = fromHeaders.keySet().iterator().next();
                         if (key != null) {
@@ -310,6 +432,7 @@ public class ProxyProcessor implements IProxyListener {
             if (hosts.isEmpty()) it.remove();
         }
     }
+
     /** Map couldHashMap provider keys to human-readable cloud names for the UI. */
     private static String resolveCloudProvider(HashMap<String, ArrayList<String>> couldHashMap) {
         if (couldHashMap == null || couldHashMap.isEmpty()) return "";
@@ -317,6 +440,7 @@ public class ProxyProcessor implements IProxyListener {
         if (key == null) return "";
         return providerKeyToName(key);
     }
+
     private boolean isOfficialCloudDomain(String hostOrUrl) {
         String h = normalizeHost(hostOrUrl);
         if (h.isEmpty()) return false;

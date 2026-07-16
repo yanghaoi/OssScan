@@ -1,7 +1,18 @@
 package burp.ui;
 
-import burp.*;
+import burp.BurpExtender;
+import burp.PersistentHttpMessage;
 import burp.Utils.Poc_Scan;
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.core.ByteArray;
+import burp.api.montoya.http.HttpService;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.responses.HttpResponse;
+import burp.api.montoya.persistence.PersistedList;
+import burp.api.montoya.persistence.PersistedObject;
+import burp.api.montoya.ui.editor.HttpRequestEditor;
+import burp.api.montoya.ui.editor.HttpResponseEditor;
 
 import javax.swing.*;
 import javax.swing.table.AbstractTableModel;
@@ -10,11 +21,12 @@ import javax.swing.table.TableModel;
 import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.awt.datatransfer.Clipboard;
-import java.net.URL;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
+import java.io.File;
 import java.io.PrintWriter;
+import java.nio.file.Paths;
 import java.util.*;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -22,17 +34,18 @@ import java.util.regex.Pattern;
 
 import static burp.Utils.Poc_Scan.hostScan;
 
-public  class InitiativeScan extends AbstractTableModel implements IMessageEditorController {
-    IExtensionHelpers helpers = BurpExtender.getHelpers();
-
-    IBurpExtenderCallbacks callbacks = BurpExtender.getCallbacks();
+public class InitiativeScan extends AbstractTableModel {
+    private final MontoyaApi api;
     ArrayList<InitiativeScan.TablesData> Udatas = new ArrayList();
-    private IMessageEditor HRequestTextEditor;
-    private IMessageEditor HResponseTextEditor;
-    private IHttpRequestResponse currentlyDisplayedItem;
+    private HttpRequestEditor HRequestTextEditor;
+    private HttpResponseEditor HResponseTextEditor;
+    private HttpRequestResponse currentlyDisplayedItem;
     private InitiativeScan.URLTable Utable;
     private final PrintWriter stdout = new PrintWriter(System.out, true);
-    private static final String EXT_SETTING_ACTIVE = "oss_scan_active";
+
+    public InitiativeScan() {
+        this.api = BurpExtender.getApi();
+    }
 
     public JSplitPane InitiativeUI() {
         JSplitPane TopAndDown_SplitPane = new JSplitPane(JSplitPane.VERTICAL_SPLIT);
@@ -68,11 +81,12 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
                     new SwingWorker<List<Poc_Scan.RequestResponseWrapper>, Void>() {
                         @Override
                         protected List<Poc_Scan.RequestResponseWrapper> doInBackground() throws Exception {
-                            List<Poc_Scan.RequestResponseWrapper> requestResponseWrappers = hostScan(callbacks, helpers, host, forceScan);
+                            // hostScan 目前仍使用旧版 API 参数，需在 Poc_Scan 迁移完成后更新此处调用方式
+                            List<Poc_Scan.RequestResponseWrapper> requestResponseWrappers = hostScan(api, host, forceScan);
                             if (requestResponseWrappers == null || requestResponseWrappers.isEmpty()) {
                                 throw new Exception("未获取到扫描结果");
                             }
-                            return requestResponseWrappers; // 返回整个列表
+                            return requestResponseWrappers;
                         }
                         @Override
                         protected void done() {
@@ -80,14 +94,13 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
                                 List<Poc_Scan.RequestResponseWrapper> responseWrapper = get();
                                 if (responseWrapper != null) {
                                     for (Poc_Scan.RequestResponseWrapper wrapper : responseWrapper) {
-                                        IHttpRequestResponse requestResponse = wrapper.getRequestResponse();
                                         String message1 = wrapper.getMessage();
                                         String hosts = wrapper.getHosts();
                                         String ossType = wrapper.getProvider();
                                         if (message1 != null && !message1.isEmpty()) {
                                             SwingUtilities.invokeLater(() -> {
-                                                Udatas.add(new TablesData(Udatas.size() + 1, hosts, ossType, message1, requestResponse));
-                                                ((URLTableModel) Utable.getModel()).fireTableDataChanged(); // 通知表格数据已更改
+                                                Udatas.add(new TablesData(Udatas.size() + 1, hosts, ossType, message1, wrapper));
+                                                ((URLTableModel) Utable.getModel()).fireTableDataChanged();
                                             });
                                         }
                                     }
@@ -95,7 +108,6 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
                                     SwingUtilities.invokeLater(() -> saveActiveResults());
                                 }
                             } catch (Exception ex) {
-                                // 在这里处理异常
                                 SwingUtilities.invokeLater(() -> {
                                     JOptionPane.showMessageDialog(TopAndDown_SplitPane, "扫描过程中发生错误: " + ex.getMessage(), "错误", JOptionPane.ERROR_MESSAGE);
                                 });
@@ -110,11 +122,11 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
         //url 表格
         Utable = new URLTable(new URLTableModel(Udatas));
         JScrollPane urlJScrollPane = new JScrollPane(Utable);
-        // 加载项目级持久化的主动扫描结果
+        // 加载项目级持久化的主动扫描结果（从 companion 文件恢复）
         loadActiveResults();
         // 初始化请求和响应编辑器
-        HRequestTextEditor = callbacks.createMessageEditor(InitiativeScan.this, false);
-        HResponseTextEditor = callbacks.createMessageEditor(InitiativeScan.this, false);
+        HRequestTextEditor = api.userInterface().createHttpRequestEditor();
+        HResponseTextEditor = api.userInterface().createHttpResponseEditor();
         // 构建请求、响应分割线
         JSplitPane RqAndRp_SplitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
         //请求和响应各自占领的比例，一人一半
@@ -123,8 +135,8 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
         JTabbedPane Ltable = new JTabbedPane();
         JTabbedPane Rtable = new JTabbedPane();
         // 构建请求/响应 UI
-        Ltable.addTab("Request", HRequestTextEditor.getComponent());
-        Rtable.addTab("Response", HResponseTextEditor.getComponent());
+        Ltable.addTab("Request", HRequestTextEditor.uiComponent());
+        Rtable.addTab("Response", HResponseTextEditor.uiComponent());
         RqAndRp_SplitPane.setLeftComponent(Ltable);
         RqAndRp_SplitPane.setRightComponent(Rtable);
 
@@ -143,7 +155,7 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
         // 定义了一个字符串数组，用于存储表格的列名
         private final String[] columnNames = {"ID","ScanHost","Cloud","Issue"};
 
-        // 定义了一个 ArrayList，用于存储表格数据，类型为 BurpExtender.TablesData
+        // 定义了一个 ArrayList，用于存储表格数据，类型为 InitiativeScan.TablesData
         private final ArrayList<InitiativeScan.TablesData> Udatas;
 
         // 构造函数，接收一个包含表格数据的 ArrayList
@@ -228,53 +240,75 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
             }
         }
 
-        private String buildFullRequestUrl(IHttpRequestResponse requestResponse) {
-            if (requestResponse == null) {
+        private String buildFullRequestUrl(PersistentHttpMessage msg) {
+            if (msg == null) {
+                stdout.println("[buildFullRequestUrl] null msg");
+                return null;
+            }
+
+            byte[] request = msg.getRequest();
+            if (request == null) {
+                stdout.println("[buildFullRequestUrl] null request bytes");
                 return null;
             }
 
             try {
-                IRequestInfo requestInfo = helpers.analyzeRequest(requestResponse);
-                if (requestInfo != null && requestInfo.getUrl() != null) {
-                    URL url = requestInfo.getUrl();
-                    if (url.getProtocol() != null && url.getHost() != null) {
-                        return url.toString();
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-
-            IHttpService httpService = requestResponse.getHttpService();
-            if (httpService == null) {
-                return null;
-            }
-
-            try {
-                byte[] request = requestResponse.getRequest();
                 String requestString = new String(request, "UTF-8");
                 String[] lines = requestString.split("\r\n");
                 if (lines.length == 0) {
+                    stdout.println("[buildFullRequestUrl] empty request lines");
                     return null;
                 }
                 String[] parts = lines[0].split(" ");
                 if (parts.length < 2) {
+                    stdout.println("[buildFullRequestUrl] invalid first line: " + lines[0]);
                     return null;
                 }
                 String path = parts[1];
-                String protocol = httpService.getProtocol();
-                if (protocol == null || protocol.trim().isEmpty()) {
-                    protocol = (httpService.getPort() == 443 || httpService.getPort() == 8443) ? "https" : "http";
+                if (!path.startsWith("/")) path = "/" + path;
+                stdout.println("[buildFullRequestUrl] path=" + path + ", firstLine=" + lines[0]);
+
+                // 优先使用 HttpService
+                HttpService httpService = msg.getHttpService();
+                if (httpService != null) {
+                    String protocol = httpService.secure() ? "https" : "http";
+                    int port = httpService.port();
+                    boolean defaultPort = (httpService.secure() && port == 443) || (!httpService.secure() && port == 80);
+                    String hostPort = defaultPort ? httpService.host() : (httpService.host() + ":" + port);
+                    String result = protocol + "://" + hostPort + path;
+                    stdout.println("[buildFullRequestUrl] using httpService, result=" + result);
+                    return result;
                 }
-                int port = httpService.getPort();
-                boolean defaultPort = ("https".equalsIgnoreCase(protocol) && port == 443) || ("http".equalsIgnoreCase(protocol) && port == 80);
-                String hostPort = defaultPort ? httpService.getHost() : (httpService.getHost() + ":" + port);
-                if (!path.startsWith("/")) {
-                    path = "/" + path;
+
+                // 回退：从 Host 请求头解析主机名
+                String host = parseHostHeader(lines);
+                stdout.println("[buildFullRequestUrl] httpService=null, hostHeader=" + (host != null ? host : "null"));
+                if (host == null) {
+                    stdout.println("[buildFullRequestUrl] no host header, returning path only: " + path);
+                    return path;
                 }
-                return protocol + "://" + hostPort + path;
-            } catch (Exception ignored) {
+                String result = "https://" + host + path;
+                stdout.println("[buildFullRequestUrl] result=" + result);
+                return result;
+            } catch (Exception e) {
+                stdout.println("[buildFullRequestUrl] exception: " + e.getMessage());
                 return null;
             }
+        }
+
+        /** 从 HTTP 请求头中提取 Host 值 */
+        private String parseHostHeader(String[] lines) {
+            for (String line : lines) {
+                if (line == null) continue;
+                String lower = line.toLowerCase(Locale.ROOT).trim();
+                if (lower.startsWith("host:")) {
+                    String val = line.substring(line.indexOf(':') + 1).trim();
+                    stdout.println("[parseHostHeader] found host=" + val);
+                    return val;
+                }
+            }
+            stdout.println("[parseHostHeader] no host header found");
+            return null;
         }
     }
     public static class TablesData {
@@ -282,14 +316,23 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
         final String URL;
         final String ossType;
         final String issue;
-        final IHttpRequestResponse requestResponse;
+        final PersistentHttpMessage requestResponse;
 
-        public TablesData(int id, String url, String ossType, String vul, IHttpRequestResponse requestResponse) {
+        public TablesData(int id, String url, String ossType, String vul, PersistentHttpMessage requestResponse) {
             this.Id = id;
             this.URL = url;
             this.ossType = ossType;
             this.issue = vul;
             this.requestResponse = requestResponse;
+        }
+
+        /** Construct from a Poc_Scan.RequestResponseWrapper, extracting raw bytes for persistence. */
+        TablesData(int id, String url, String ossType, String vul, Poc_Scan.RequestResponseWrapper wrapper) {
+            this.Id = id;
+            this.URL = url;
+            this.ossType = ossType;
+            this.issue = vul;
+            this.requestResponse = wrapper != null ? wrapper.toPersistentHttpMessage() : null;
         }
     }
     //用于显示TablesData列表中的数据，并处理表格选择事件
@@ -379,20 +422,22 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
 
         //选中表格中的某一行
         public void changeSelection(int row, int col, boolean toggle, boolean extend) {
-//            InitiativeScan.TablesData dataEntry = InitiativeScan.this.Udatas.get(convertRowIndexToModel(row));
-//            HRequestTextEditor.setMessage(dataEntry.requestResponse.getRequest(), true);
-//            HResponseTextEditor.setMessage(dataEntry.requestResponse.getResponse(), false);
-//            currentlyDisplayedItem = dataEntry.requestResponse;
-//            super.changeSelection(row, col, toggle, extend);
             super.changeSelection(row, col, toggle, extend);
             // 从模型中获取当前行的数据
             URLTableModel model = (URLTableModel) getModel();
             TablesData dataEntry = model.Udatas.get(convertRowIndexToModel(row));
 
             if (dataEntry != null && dataEntry.requestResponse != null) {
-                HRequestTextEditor.setMessage(dataEntry.requestResponse.getRequest(), true);
-                HResponseTextEditor.setMessage(dataEntry.requestResponse.getResponse(), false);
-                currentlyDisplayedItem = dataEntry.requestResponse;
+                PersistentHttpMessage msg = dataEntry.requestResponse;
+                HttpRequest httpRequest = msg.toHttpRequest();
+                HttpResponse httpResponse = msg.toHttpResponse();
+                if (httpRequest != null) {
+                    HRequestTextEditor.setRequest(httpRequest);
+                }
+                if (httpResponse != null) {
+                    HResponseTextEditor.setResponse(httpResponse);
+                }
+                currentlyDisplayedItem = msg.toHttpRequestResponse();
             }
         }
     }
@@ -411,92 +456,94 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
         return null;
     }
 
-    @Override
-    public IHttpService getHttpService() {
-        return currentlyDisplayedItem == null ? null : currentlyDisplayedItem.getHttpService();
-    }
-
-    @Override
-    public byte[] getRequest() {
-        return currentlyDisplayedItem == null ? null : currentlyDisplayedItem.getRequest();
-    }
-
-    @Override
-    public byte[] getResponse() {
-        return currentlyDisplayedItem == null ? null : currentlyDisplayedItem.getResponse();
-    }
-
     // ========== 项目级扫描结果持久化（主动扫描） ==========
+    // 使用 Montoya API 原生 PersistedObject API，
+    // 通过 setHttpRequestResponse / setChildObject / PersistedList 存储，
+    // 数据自动跟随 .burp 项目文件保存/加载，实现项目级隔离。
 
-    private void saveActiveResults() {
+    public void saveActiveResults() {
         try {
-            if (callbacks == null) return;
-            StringBuilder sb = new StringBuilder();
-            sb.append("[\n");
+            PersistedObject extData = BurpExtender.getApi().persistence().extensionData();
+            // 清理旧数据
+            PersistedList<String> oldIndex = extData.getStringList("active_index");
+            if (oldIndex != null) {
+                for (String key : oldIndex) {
+                    extData.deleteChildObject(key);
+                }
+                extData.deleteStringList("active_index");
+            }
+
+            // 写入新数据
+            PersistedList<String> indexList = PersistedList.persistedStringList();
             for (int i = 0; i < Udatas.size(); i++) {
                 TablesData d = Udatas.get(i);
-                sb.append("  {\n");
-                sb.append("    \"source\": ").append(jsonEscape("")).append(",\n");
-                sb.append("    \"url\": ").append(jsonEscape(d.URL)).append(",\n");
-                sb.append("    \"cloud\": ").append(jsonEscape(d.ossType)).append(",\n");
-                sb.append("    \"issue\": ").append(jsonEscape(d.issue)).append("\n");
-                if (d.requestResponse != null && d.requestResponse.getHttpService() != null) {
-                    IHttpService svc = d.requestResponse.getHttpService();
-                    byte[] req = d.requestResponse.getRequest();
-                    byte[] resp = d.requestResponse.getResponse();
-                    sb.append(",\n");
-                    sb.append("    \"host\": ").append(jsonEscape(svc.getHost())).append(",\n");
-                    sb.append("    \"port\": ").append(svc.getPort()).append(",\n");
-                    sb.append("    \"protocol\": ").append(jsonEscape(svc.getProtocol())).append(",\n");
-                    sb.append("    \"request\": \"").append(req != null ? Base64.getEncoder().encodeToString(req) : "").append("\",\n");
-                    sb.append("    \"response\": \"").append(resp != null ? Base64.getEncoder().encodeToString(resp) : "").append("\"\n");
+                String key = "active_" + i;
+
+                PersistedObject obj = PersistedObject.persistedObject();
+                obj.setString("url", d.URL);
+                obj.setString("cloud", d.ossType);
+                obj.setString("issue", d.issue);
+                if (d.requestResponse != null) {
+                    // 将 PersistentHttpMessage 转为 HttpRequest + HttpResponse
+                    byte[] reqBytes = d.requestResponse.getRequest();
+                    byte[] respBytes = d.requestResponse.getResponse();
+                    HttpService svc = d.requestResponse.getHttpService();
+                    HttpRequest httpReq = null;
+                    HttpResponse httpResp = null;
+                    if (reqBytes != null) {
+                        if (svc != null) {
+                            httpReq = HttpRequest.httpRequest(svc, ByteArray.byteArray(reqBytes));
+                        } else {
+                            httpReq = HttpRequest.httpRequest(ByteArray.byteArray(reqBytes));
+                        }
+                    }
+                    if (respBytes != null) {
+                        httpResp = HttpResponse.httpResponse(ByteArray.byteArray(respBytes));
+                    }
+                    if (httpReq != null) {
+                        HttpRequestResponse rr = HttpRequestResponse.httpRequestResponse(httpReq, httpResp);
+                        obj.setHttpRequestResponse("http", rr);
+                    }
                 }
-                sb.append("  }");
-                if (i < Udatas.size() - 1) sb.append(",");
-                sb.append("\n");
+
+                extData.setChildObject(key, obj);
+                indexList.add(key);
             }
-            sb.append("]\n");
-            callbacks.saveExtensionSetting(EXT_SETTING_ACTIVE, sb.toString());
+            extData.setStringList("active_index", indexList);
         } catch (Throwable t) {
             System.err.println("saveActiveResults failed: " + t.getMessage());
         }
     }
 
-    private void loadActiveResults() {
+    public void loadActiveResults() {
         try {
-            if (callbacks == null) return;
-            String json = callbacks.loadExtensionSetting(EXT_SETTING_ACTIVE);
-            if (json == null || json.trim().isEmpty() || json.trim().equals("[]")) return;
+            PersistedObject extData = BurpExtender.getApi().persistence().extensionData();
+            PersistedList<String> indexList = extData.getStringList("active_index");
+            if (indexList == null || indexList.isEmpty()) return;
 
             Udatas.clear();
-            Pattern objPattern = Pattern.compile("\\{[^}]+\\}", Pattern.DOTALL);
-            Matcher matcher = objPattern.matcher(json);
+            for (String key : indexList) {
+                PersistedObject obj = extData.getChildObject(key);
+                if (obj == null) continue;
 
-            while (matcher.find()) {
-                String obj = matcher.group();
-                String url = extractJsonStr(obj, "url");
-                String cloud = extractJsonStr(obj, "cloud");
-                String issue = extractJsonStr(obj, "issue");
-                String host = extractJsonStr(obj, "host");
-                int port = extractJsonInt(obj, "port", 443);
-                String protocol = extractJsonStr(obj, "protocol");
-                String reqB64 = extractJsonStr(obj, "request");
-                String respB64 = extractJsonStr(obj, "response");
+                String url = obj.getString("url");
+                String cloud = obj.getString("cloud");
+                String issue = obj.getString("issue");
+                HttpRequestResponse rr = obj.getHttpRequestResponse("http");
 
-                byte[] request = (reqB64 == null || reqB64.isEmpty()) ? null : Base64.getDecoder().decode(reqB64);
-                byte[] response = (respB64 == null || respB64.isEmpty()) ? null : Base64.getDecoder().decode(respB64);
-
-                IHttpService httpService = null;
-                if (host != null && !host.isEmpty()) {
-                    httpService = new PersistentHttpMessage.Service(host, port, protocol != null ? protocol : "http");
+                PersistentHttpMessage msg = null;
+                if (rr != null) {
+                    byte[] reqBytes = rr.request() != null ? rr.request().toByteArray().getBytes() : null;
+                    byte[] respBytes = rr.response() != null ? rr.response().toByteArray().getBytes() : null;
+                    HttpService svc = rr.httpService();
+                    msg = new PersistentHttpMessage(reqBytes, respBytes, svc);
                 }
 
-                IHttpRequestResponse rr = new PersistentHttpMessage(request, response, httpService);
                 Udatas.add(new TablesData(Udatas.size() + 1,
                         url != null ? url : "",
                         cloud != null ? cloud : "",
                         issue != null ? issue : "",
-                        rr));
+                        msg));
             }
 
             SwingUtilities.invokeLater(() -> ((URLTableModel) Utable.getModel()).fireTableDataChanged());
@@ -504,6 +551,8 @@ public  class InitiativeScan extends AbstractTableModel implements IMessageEdito
             System.err.println("loadActiveResults failed: " + t.getMessage());
         }
     }
+
+
 
     private static String extractJsonStr(String json, String key) {
         try {
