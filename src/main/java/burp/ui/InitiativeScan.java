@@ -18,20 +18,14 @@ import javax.swing.*;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableModel;
-import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
-import java.io.File;
 import java.io.PrintWriter;
-import java.nio.file.Paths;
 import java.util.*;
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
 import static burp.Utils.Poc_Scan.hostScan;
 
 public class InitiativeScan extends AbstractTableModel {
@@ -554,28 +548,4 @@ public class InitiativeScan extends AbstractTableModel {
 
 
 
-    private static String extractJsonStr(String json, String key) {
-        try {
-            Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"", Pattern.CASE_INSENSITIVE);
-            Matcher m = p.matcher(json);
-            return m.find() ? m.group(1) : "";
-        } catch (Throwable t) {
-            return "";
-        }
     }
-
-    private static int extractJsonInt(String json, String key, int defaultVal) {
-        try {
-            Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
-            Matcher m = p.matcher(json);
-            return m.find() ? Integer.parseInt(m.group(1)) : defaultVal;
-        } catch (Throwable t) {
-            return defaultVal;
-        }
-    }
-
-    private static String jsonEscape(String s) {
-        if (s == null) return "\"\"";
-        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\"";
-    }
-}

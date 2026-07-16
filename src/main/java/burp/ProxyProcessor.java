@@ -4,7 +4,6 @@ import burp.Utils.Date_tidy;
 import burp.Utils.DebugLog;
 import burp.Utils.Poc_Scan;
 import burp.Utils.ScanDedup;
-import burp.Utils.VulnLogger;
 
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.http.HttpService;

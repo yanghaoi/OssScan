@@ -48,6 +48,13 @@ public final class ConfigTab {
         // --- 调试 ---
         JCheckBox debugToggle = new JCheckBox("Debug");
         DebugLog.bind(debugToggle);
+        // 调试开关状态持久化到配置文件
+        debugToggle.addActionListener(e -> {
+            if (extensionConfig != null) {
+                extensionConfig.debugEnabled = debugToggle.isSelected();
+                saveConfigCallback.run();
+            }
+        });
 
         JCheckBox runtimeToggle = new JCheckBox("Runtime");
         runtimeToggle.setToolTipText("Enable runtime logs in addition to debug logs.");

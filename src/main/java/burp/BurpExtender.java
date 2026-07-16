@@ -3,7 +3,6 @@ package burp;
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.ByteArray;
-import burp.api.montoya.core.Registration;
 import burp.api.montoya.http.HttpService;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
@@ -11,10 +10,6 @@ import burp.api.montoya.http.message.responses.HttpResponse;
 import burp.api.montoya.logging.Logging;
 import burp.api.montoya.persistence.PersistedList;
 import burp.api.montoya.persistence.PersistedObject;
-import burp.api.montoya.proxy.ProxyHttpRequestResponse;
-import burp.api.montoya.proxy.http.InterceptedRequest;
-import burp.api.montoya.proxy.http.ProxyRequestHandler;
-import burp.api.montoya.proxy.http.ProxyRequestReceivedAction;
 import burp.api.montoya.ui.UserInterface;
 import burp.api.montoya.ui.editor.HttpRequestEditor;
 import burp.api.montoya.ui.editor.HttpResponseEditor;
@@ -37,14 +32,11 @@ import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
 import java.io.File;
 import java.io.PrintWriter;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import burp.Utils.ConfigManager;
 
@@ -137,6 +129,8 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
         // 总开关 & 禁用 POC 类型注入 Poc_Scan
         Poc_Scan.setMasterEnabled(extensionConfig.masterEnabled);
         Poc_Scan.setDisabledPocTypes(extensionConfig.disabledPocTypes);
+        // 从配置文件恢复调试日志开关
+        DebugLog.setDebug(extensionConfig.debugEnabled);
 
         // Prefer using JVM working directory like other plugins: System.getProperty("user.dir")
         String pluginDir = System.getProperty("user.dir");
@@ -751,31 +745,5 @@ private void addScanResult(String sourceUrl, String hosts, String message, Strin
         }
     }
 
-
-
-    private static String extractJsonStr(String json, String key) {
-        try {
-            Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"", Pattern.CASE_INSENSITIVE);
-            Matcher m = p.matcher(json);
-            return m.find() ? m.group(1) : "";
-        } catch (Throwable t) {
-            return "";
-        }
-    }
-
-    private static int extractJsonInt(String json, String key, int defaultVal) {
-        try {
-            Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
-            Matcher m = p.matcher(json);
-            return m.find() ? Integer.parseInt(m.group(1)) : defaultVal;
-        } catch (Throwable t) {
-            return defaultVal;
-        }
-    }
-
-    private static String jsonEscape(String s) {
-        if (s == null) return "\"\"";
-        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\"";
-    }
 
 }

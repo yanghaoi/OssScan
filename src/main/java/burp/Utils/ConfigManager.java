@@ -13,6 +13,7 @@ import java.util.regex.Pattern;
 public final class ConfigManager {
     public static final String CONFIG_FILE_NAME = "OssScan_config.json";
     public static final String FIELD_MASTER_ENABLED = "master_enabled";
+    public static final String FIELD_DEBUG_ENABLED = "debug_enabled";
     public static final String FIELD_SCAN_OFFICIAL_DOMAINS = "scan_official_domains";
     public static final String FIELD_SCAN_RESPONSE_BODY = "scan_response_body_for_non_file_requests";
     public static final String FIELD_LOG_DIRECTORY = "log_directory";
@@ -23,6 +24,7 @@ public final class ConfigManager {
 
     public static final class Config {
         public boolean masterEnabled = true;
+        public boolean debugEnabled;
         public boolean scanOfficialDomains;
         public boolean scanResponseBodyForNonFileRequests;
         public String logDirectory;
@@ -65,6 +67,7 @@ public final class ConfigManager {
         Config config = new Config();
         config.scanOfficialDomains = defaultScanOfficial;
         config.scanResponseBodyForNonFileRequests = false;
+        config.debugEnabled = Boolean.parseBoolean(System.getProperty("ossscan.debug", "false"));
         config.logDirectory = null;
 
         if (path == null) {
@@ -83,6 +86,11 @@ public final class ConfigManager {
             Boolean loadedMasterEnabled = parseBoolean(content, FIELD_MASTER_ENABLED);
             if (loadedMasterEnabled != null) {
                 config.masterEnabled = loadedMasterEnabled;
+            }
+
+            Boolean loadedDebugEnabled = parseBoolean(content, FIELD_DEBUG_ENABLED);
+            if (loadedDebugEnabled != null) {
+                config.debugEnabled = loadedDebugEnabled;
             }
 
             Boolean loadedScanOfficial = parseBoolean(content, FIELD_SCAN_OFFICIAL_DOMAINS);
@@ -130,6 +138,8 @@ public final class ConfigManager {
         sb.append("{\n");
         sb.append("  \"").append(FIELD_MASTER_ENABLED).append("\": ")
                 .append(config.masterEnabled).append(",\n");
+        sb.append("  \"").append(FIELD_DEBUG_ENABLED).append("\": ")
+                .append(config.debugEnabled).append(",\n");
         sb.append("  \"").append(FIELD_SCAN_OFFICIAL_DOMAINS).append("\": ")
                 .append(config.scanOfficialDomains).append(",\n");
         sb.append("  \"").append(FIELD_SCAN_RESPONSE_BODY).append("\": ")

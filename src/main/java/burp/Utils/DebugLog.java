@@ -21,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *  - or calling DebugLog.setDebug(true) from code
  */
 public final class DebugLog {
-    private static volatile boolean DEBUG = Boolean.parseBoolean(System.getProperty("ossscan.debug", "true"));
+    private static volatile boolean DEBUG = Boolean.parseBoolean(System.getProperty("ossscan.debug", "false"));
     private static volatile PrintWriter out = new PrintWriter(System.out, true);
     private static volatile PrintWriter err = new PrintWriter(System.err, true);
     
